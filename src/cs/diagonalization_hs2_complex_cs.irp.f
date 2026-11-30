@@ -153,6 +153,14 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
   integer                       :: off, idx0, n_rej_s2, n_rej_im, n_rej_win, n_thick
   character*(16)                :: dv_why
 
+  ! Wall time of each part of the Davidson (cs_dav_debug), accumulated by dv_lap:
+  ! 1 QR, 2 H|u> (and H|u_fix> of the window), 3 projection of S2 (U^H S),
+  ! 4 projection of H and U^H U, 5 subspace eigenproblem (zggev, energies, S2),
+  ! 6 state following (Ritz vectors for the overlaps, filters, swaps),
+  ! 7 Ritz vectors and residuals, 8 restart (re-contraction of U, W, S)
+  double precision              :: dv_t(8), dv_tc(8), dv_w0
+  integer                       :: n_hu
+
   include 'constants.include.F'
 
   N_st_diag = N_st_diag_in
@@ -405,11 +413,16 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
     !$OMP END PARALLEL DO
   endif
 
+  dv_t = 0.d0
+  n_hu = 0
+  call wall_time(dv_w0)
+
   do while (.not.converged)
     itertot = itertot+1
     if (itertot > max(1,cs_dav_max_cycles)) then
       exit
     endif
+    dv_tc = dv_t
 
     if (cs_dav_thick_restart) then
       y_keep      = (0.d0,0.d0)
@@ -464,12 +477,15 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
           enddo
           !$OMP END PARALLEL DO
         endif
+        call dv_lap(dv_t, 1, dv_w0)
 
         ! N_st_diag new vectors, or 2 N_st_diag at the first iteration after a thick restart
         do j = shift+1, shift2, N_st_diag
           call H_S2_u_0_nstates_openmp_complex_cs(W(1,j),S_d,U(1,j),N_st_diag,sze)
           S(1:sze,j:j+N_st_diag-1) = cmplx(real(dble(S_d(1:sze,1:N_st_diag))), real(dimag(S_d(1:sze,1:N_st_diag))))
+          n_hu += N_st_diag
         enddo
+        call dv_lap(dv_t, 2, dv_w0)
 
       ! Compute s_kl = <u_k | S_l> = <u_k| S2 |u_l>
       ! -------------------------------------------
@@ -490,6 +506,7 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
           enddo
         enddo
         !$OMP END PARALLEL DO
+      call dv_lap(dv_t, 3, dv_w0)
 
       ! Compute h_kl = <u_k | W_l> = <u_k| H |u_l>
       ! -------------------------------------------
@@ -501,6 +518,7 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
       call zgemm('C','N', shift2, shift2, sze,                       &
           (1.d0,0d0), U, size(U,1), U, size(U,1),                          &
           (0.d0,0d0), s_tmp, size(s_tmp,1))
+      call dv_lap(dv_t, 4, dv_w0)
 
       ! cs_sf_window: reference energy of each state, the Hermitian Rayleigh
       ! quotient of the reference vector u_fix (input vectors of diagonalize_ci_cs,
@@ -523,7 +541,9 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
           endif
         enddo
         deallocate(u_wr, w_wr, s_wr)
+        n_hu += N_st
       endif
+      call dv_lap(dv_t, 2, dv_w0)
 
       ! Diagonalize the projected Hamiltonian using the generalized eigenvalue problem
       ! h y = lambda s_tmp y
@@ -585,6 +605,7 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
       do k=1,shift2
         s2(k) = s_(k,k)
       enddo
+      call dv_lap(dv_t, 5, dv_w0)
 
       ! S2 filter: |S2 - expected_s2| < cs_sf_s2_tol for the state following
       ! (0.6 without state following); s2_loose is the former 0.6 filter, used
@@ -851,6 +872,7 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
 
       ! Swapped eigenvectors
       prev_y = y
+      call dv_lap(dv_t, 6, dv_w0)
 
       ! cs_dav_thick_restart: Ritz vectors (in the basis U) of this iteration
       ! and of the previous one
@@ -898,6 +920,7 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
         endif
       enddo
       !$OMP END PARALLEL DO
+      call dv_lap(dv_t, 7, dv_w0)
 
       if ((itertot>1).and.(iter == 1)) then
         !don't print
@@ -1009,10 +1032,14 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
     else
       off = 0
     endif
+    call dv_lap(dv_t, 8, dv_w0)
 
     if (cs_dav_debug) then
       write(6,'(A,I4,A,I3,A,I5,A,L2,A,100ES10.2)') ' DV restart cyc', itertot, '  iterations', iter, &
           '  subspace', shift2, '  thick', thick_next, '  residuals', (dble(residual_norm(l)), l=1,N_st)
+      write(6,'(A,I4,A,8F9.1,A,F10.1)') ' DV time cyc', itertot,                                   &
+          '  QR Hu S2proj Hproj eig follow resid restart (s):', dv_t(1:8) - dv_tc(1:8),            &
+          '  total', sum(dv_t(1:8) - dv_tc(1:8))
       do l = 1, N_st
         write(6,'(A,I4,A,I2,A,F10.7)') ' DV restart cyc', itertot, ' st', l,                         &
             '  |<u|u_input>| =', dbg_sf_ovh(u_in(1,l), u_ref(1,l), sze)
@@ -1042,6 +1069,15 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
     write(6,'(A,I4,A,L2,A,I4,A,3I6)') ' DV end  cycles', min(itertot, max(1,cs_dav_max_cycles)), &
         '  converged', converged, '  thick restarts', n_thick,                                &
         '  max-overlap rejected by S2 / Im / window', n_rej_s2, n_rej_im, n_rej_win
+    call dv_lap(dv_t, 8, dv_w0)
+    write(6,'(A,8F10.1,A,F11.1)') ' DV time end  QR Hu S2proj Hproj eig follow resid restart (s):', &
+        dv_t(1:8), '  total', sum(dv_t(1:8))
+    if (sum(dv_t(1:8)) > 0.d0) then
+      write(6,'(A,8F6.1)') ' DV time end  (% of total)                                       ', &
+          100.d0 * dv_t(1:8) / sum(dv_t(1:8))
+    endif
+    write(6,'(A,I8,A,F10.3)') ' DV time end  H|u> products', n_hu, '  s per product (Davidson total)', &
+        sum(dv_t(1:8)) / dble(max(1,n_hu))
   endif
   if (allocated(u_ref)) deallocate(u_ref)
   if (allocated(u_thick)) deallocate(u_thick, y_keep, y_keep_prev)
@@ -1068,4 +1104,17 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
       lambda, prev_y                                                 &
       )
   FREE nthreads_davidson
+end
+
+subroutine dv_lap(t, k, w0)
+  implicit none
+  BEGIN_DOC
+  ! cs_dav_debug: adds the wall time elapsed since w0 to t(k) and sets w0 to the current wall time
+  END_DOC
+  double precision, intent(inout) :: t(*), w0
+  integer, intent(in)             :: k
+  double precision                :: w1
+  call wall_time(w1)
+  t(k) = t(k) + w1 - w0
+  w0 = w1
 end

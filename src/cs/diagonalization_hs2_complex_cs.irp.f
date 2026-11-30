@@ -147,6 +147,7 @@ subroutine davidson_diag_hjj_sjj_complex_cs(dets_in,u_in,H_jj,s2_out,energies,di
   integer                       :: shift, shift2, itermax, istate
   double precision              :: r1, r2, alpha, t1, t2
   logical                       :: state_ok(N_st_diag_in*davidson_sze_max)
+  logical                       :: s2_loose(N_st_diag_in*davidson_sze_max)
   integer                       :: nproc_target, info
   integer                       :: order(N_st_diag_in)
   double precision              :: cmax, val
@@ -514,21 +515,30 @@ subroutine davidson_diag_hjj_sjj_complex_cs(dets_in,u_in,H_jj,s2_out,energies,di
         s2(k) = s_(k,k)
       enddo
 
+      ! S2 filter: |S2 - expected_s2| < cs_sf_s2_tol for the state following
+      ! (0.6 without state following); s2_loose is the former 0.6 filter, used
+      ! when the strict one leaves no candidate
       if (only_expected_s2) then
           do k=1,shift2
-            state_ok(k) = ((dabs(dble(s2(k))-expected_s2) < 0.6d0) .and. (dabs(dimag(s2(k))) < 0.1d0))
+            s2_loose(k) = ((dabs(dble(s2(k))-expected_s2) < 0.6d0) .and. (dabs(dimag(s2(k))) < 0.1d0))
+            if (state_following) then
+              state_ok(k) = s2_loose(k) .and. (dabs(dble(s2(k))-expected_s2) < cs_sf_s2_tol)
+            else
+              state_ok(k) = s2_loose(k)
+            endif
           enddo
       else
         do k=1,size(state_ok)
           state_ok(k) = .True.
+          s2_loose(k) = .True.
         enddo
       endif
 
       if (state_following) then
 
-        integer ::  state(N_st), idx
+        integer ::  state(N_st), idx, pass
         double precision :: omax
-        logical :: used
+        logical :: used, accept
         logical, allocatable :: ok(:)
         complex*16, allocatable :: overlp(:,:)
 
@@ -581,24 +591,46 @@ subroutine davidson_diag_hjj_sjj_complex_cs(dets_in,u_in,H_jj,s2_out,energies,di
         state = 0
         do l = 1, N_st
 
-          omax = 0d0
-          idx = 0
-          do k = 1, shift2
+          ! Pass 1: S2 filter (cs_sf_s2_tol). With a strict cs_sf_s2_tol, if no
+          ! candidate passes it, pass 2 widens it to 0.6 and pass 3 drops it,
+          ! instead of leaving idx = 0. At 0.6 (default), only pass 1.
+          do pass = 1, 3
+            omax = 0d0
+            idx = 0
+            do k = 1, shift2
 
-            ! Already used ?
-            used = .False.
-            do i = 1, N_st
-              if (state(i) == k) then
-                used = .True.
+              ! Already used ?
+              used = .False.
+              do i = 1, N_st
+                if (state(i) == k) then
+                  used = .True.
+                endif
+              enddo
+
+              if (pass == 1) then
+                accept = state_ok(k)
+              else if (pass == 2) then
+                accept = s2_loose(k)
+              else
+                accept = .True.
+              endif
+
+              ! Maximum overlap
+              if ((cdabs(overlp(k,l)) > omax) .and. (.not. used) .and. accept) then
+                omax = cdabs(overlp(k,l))
+                idx = k
               endif
             enddo
-
-            ! Maximum overlap
-            if ((cdabs(overlp(k,l)) > omax) .and. (.not. used) .and. state_ok(k)) then
-              omax = cdabs(overlp(k,l))
-              idx = k
-            endif
+            if ((idx /= 0) .or. (cs_sf_s2_tol >= 0.6d0)) exit
           enddo
+
+          if (pass == 2) then
+            print *, 'cs_sf_s2_tol: no candidate with |S2-expected_s2| <', cs_sf_s2_tol,  &
+                'for state', l, '; S2 filter widened to 0.6'
+          else if (pass == 3) then
+            print *, 'cs_sf_s2_tol: no candidate with the expected S2 for state', l,      &
+                '; S2 filter dropped'
+          endif
 
           state(l) = idx
         enddo

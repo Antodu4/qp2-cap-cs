@@ -161,6 +161,10 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
   double precision              :: dv_t(8), dv_tc(8), dv_w0
   integer                       :: n_hu
 
+  ! Projection of S2: S converted to double precision by blocks of s2_blk rows
+  complex*16, allocatable       :: s_buf(:,:)
+  integer                       :: s2_blk, kb
+
   include 'constants.include.F'
 
   N_st_diag = N_st_diag_in
@@ -213,6 +217,7 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
          + 2.d0*(N_st_diag*itermax)               &! s2,lambda
          + 1.d0*(N_st_diag)                       &! residual_norm
          + 3d0*(N_st_diag*itermax)**2             &! h_cp,y_left,s_cp
+         + dble(min(8192,sze))*(N_st_diag*itermax) &! s_buf
          + 2d0*(N_st_diag*itermax)                &! max_U,pos_U
                                                    ! In H_S2_u_0_nstates_zmq
          + 3.d0*(N_st_diag*N_det)                 &! u_t, v_t, s_t on collector
@@ -299,6 +304,9 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
       y_left(N_st_diag*itermax,N_st_diag*itermax),                   &
       s_cp(N_st_diag*itermax,N_st_diag*itermax),                     &
       max_U(N_st_diag*itermax), pos_U(N_st_diag*itermax))
+
+  s2_blk = min(8192,sze)
+  allocate(s_buf(s2_blk,N_st_diag*itermax))
 
   h = (0.d0,0d0)
   U = (0.d0,0d0)
@@ -496,16 +504,24 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
       ! diagonalize_ci_cs c-normalizes the converged vectors and recomputes the
       ! energy as the c-product quotient U^T H U / U^T U afterwards.
 
-       !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(i,j,k) COLLAPSE(2)
-       do j=1,shift2
-         do i=1,shift2
-           s_(i,j) = 0.d0
-           do k=1,sze
-             s_(i,j) = s_(i,j) + DCONJG(U(k,i)) * dcmplx(dble(S(k,j)),dble(aimag(S(k,j))))
-           enddo
+      ! S is stored in single precision: it is converted to double precision by
+      ! blocks of s2_blk rows and U^H S is accumulated with zgemm. The former
+      ! OpenMP triple loop over (i,j,k) re-read two vectors of length sze for
+      ! each (i,j) and was 7 to 13 times slower than the zgemm of h below.
+      s_(1:shift2,1:shift2) = (0.d0,0.d0)
+      do k = 1, sze, s2_blk
+        kb = min(s2_blk, sze-k+1)
+        !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(i,j)
+        do j = 1, shift2
+          do i = 1, kb
+            s_buf(i,j) = dcmplx(dble(S(k+i-1,j)), dble(aimag(S(k+i-1,j))))
           enddo
         enddo
         !$OMP END PARALLEL DO
+        call zgemm('C','N', shift2, shift2, kb,                          &
+            (1.d0,0d0), U(k,1), size(U,1), s_buf, size(s_buf,1),         &
+            (1.d0,0d0), s_, size(s_,1))
+      enddo
       call dv_lap(dv_t, 3, dv_w0)
 
       ! Compute h_kl = <u_k | W_l> = <u_k| H |u_l>
@@ -547,9 +563,18 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
 
       ! Diagonalize the projected Hamiltonian using the generalized eigenvalue problem
       ! h y = lambda s_tmp y
+      ! With do_qr_dav, U is orthonormalized by the Hermitian QR above, so
+      ! s_tmp = U^H U = Id up to round-off: the standard problem h y = lambda y
+      ! is solved with zgeev (right eigenvectors only, same sorting by real part
+      ! as lapack_zggev), several times faster than the QZ algorithm of zggev,
+      ! which also computed the unused left eigenvectors.
       h_cp = h
       s_cp = s_tmp
-      call lapack_zggev(h_cp,s_tmp,size(h,1),shift2,lambda,y_left,y,info)
+      if (do_qr_dav) then
+        call diag_general_complex(lambda,y,h_cp,size(h,1),shift2,info)
+      else
+        call lapack_zggev(h_cp,s_tmp,size(h,1),shift2,lambda,y_left,y,info)
+      endif
 
        ! Normalization to have Y^* s_tmp Y = Id
        ! => y = 1/sqrt(y^* s_tmp y)
@@ -1094,7 +1119,7 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
   write(6,'(A)') ''
   call write_time(6)
 
-  deallocate(W,S)
+  deallocate(W,S,s_buf)
 
   deallocate (                                                       &
       residual_norm,                                                 &

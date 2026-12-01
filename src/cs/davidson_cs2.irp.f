@@ -17,10 +17,13 @@
 !     orthonormal): no H|u> product at the restart;
 !   - the overlaps of the state following are computed in the subspace from
 !     c = U^H u_ref, the references being normalized (overlaps <= 1);
-!   - the Ritz vector of smallest residual of each state is kept: if the
-!     residual grows by more than dv2_div_factor, the Davidson restarts from
-!     it (at most dv2_max_best_restarts times), and it is returned when the
-!     Davidson does not converge;
+!   - the Ritz vector of smallest residual of each state is kept: if, for
+!     dv2_div_iters consecutive iterations, the residual is more than
+!     dv2_div_factor times this best one and the Ritz vector has left it
+!     (overlap below dv2_div_overlap or energy moved by more than dv2_div_de),
+!     the Davidson restarts from it (at most dv2_max_best_restarts times, no
+!     test in the dv2_grace iterations after such a restart, the cut cycle
+!     is not counted), and it is returned when the Davidson does not converge;
 !   - the subspace problem is solved by zggev without left eigenvectors.
 !
 ! With cs_harmonic_ritz, the Ritz vectors of each state are the harmonic Ritz
@@ -58,9 +61,15 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
 
   double precision, parameter   :: dv2_div_factor = 1.d2
   integer, parameter            :: dv2_max_best_restarts = 2
+  ! The residual of the complex Davidson oscillates by a factor 10 to 100 within
+  ! a cycle: a divergence must last and move the vector away from the best one
+  integer, parameter            :: dv2_div_iters = 3
+  double precision, parameter   :: dv2_div_overlap = 0.9d0
+  double precision, parameter   :: dv2_div_de = 1.d-3
+  integer, parameter            :: dv2_grace = 5
 
   integer                       :: b, itermax, mmax, ncol, m, m1, m_prev, nq, nsel, msub
-  integer                       :: iter, itertot, i, j, k, kk, l, p, info, n_best_rst
+  integer                       :: iter, itertot, i, j, k, kk, l, p, info, n_best_rst, n_grace
   integer                       :: nproc_target, maxab, kbest, lbest, idx0, nnear, nacc
   integer                       :: quota, nextra, n_rej_s2, n_rej_im, n_rej_win, n_thick
   double precision              :: r1, r2, rss, sc, best, thr
@@ -76,9 +85,9 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   complex*16, allocatable       :: A(:,:), B_(:,:), Y(:,:), T(:,:), Q(:,:), ev(:), lam(:), s2v(:)
   complex*16, allocatable       :: ysel(:,:), ysel_prev(:,:), lsel(:), s2sel(:)
   complex*16, allocatable       :: xr(:,:), u_best(:,:), l_best(:), s2_best(:), u_wr(:,:), w_wr(:,:), s_wr(:,:)
-  double precision, allocatable :: res(:), res_prev(:), res_best(:), ov(:,:), ere(:)
-  logical, allocatable          :: fin(:), state_ok(:), s2_loose(:), im_bad(:), used(:), dup(:)
-  integer, allocatable          :: iorder(:), sel(:), chosen(:), pass_of(:)
+  double precision, allocatable :: res(:), res_prev(:), res_best(:), ov(:,:), ere(:), ov_best(:)
+  logical, allocatable          :: fin(:), state_ok(:), s2_loose(:), im_bad(:), used(:), dup(:), div_st(:)
+  integer, allocatable          :: iorder(:), sel(:), chosen(:), pass_of(:), n_high(:)
   complex*16                    :: sigma(N_st), e_ref_tot(N_st)
 
   double precision              :: dv_t(8), dv_tc(8), dv_w0
@@ -177,6 +186,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   allocate(ysel(ncol,b), ysel_prev(ncol,b), lsel(b), s2sel(b))
   allocate(u_ref(sze,N_st), u_inp(sze,N_st), xr(sze,N_st), u_best(sze,N_st), l_best(N_st), s2_best(N_st))
   allocate(res(b), res_prev(N_st), res_best(N_st), ov(ncol,N_st), ere(ncol))
+  allocate(ov_best(N_st), div_st(N_st), n_high(N_st))
   allocate(fin(ncol), state_ok(ncol), s2_loose(ncol), im_bad(ncol), used(ncol), dup(ncol))
   allocate(iorder(ncol), sel(b), chosen(N_st), pass_of(N_st))
 
@@ -188,6 +198,9 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   n_rej_win  = 0
   n_thick    = 0
   n_best_rst = 0
+  n_grace    = 0
+  n_high     = 0
+  ov_best    = 1.d0
   res_prev   = huge(1.d0)
   res_best   = huge(1.d0)
   dv_t = 0.d0
@@ -263,10 +276,12 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   itertot = 0
   do while (.not. converged)
     itertot = itertot + 1
-    if (itertot > max(1,cs_dav_max_cycles)) exit
+    ! The cycles cut by a restart from the best vectors are not counted
+    if (itertot - n_best_rst > max(1,cs_dav_max_cycles)) exit
     dv_tc = dv_t
     iter = 0
     diverged = .False.
+    div_st   = .False.
 
     do
       iter = iter + 1
@@ -607,10 +622,32 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
         exit
       endif
 
-      ! Divergence after a near convergence: restart from the best vectors
-      if (n_best_rst < dv2_max_best_restarts) then
+      ! Divergence after a near convergence: restart from the best vectors.
+      ! State l diverges when, for dv2_div_iters consecutive iterations, its
+      ! residual is more than dv2_div_factor times its best one (< 1e-4) and
+      ! its Ritz vector has left the best one (|<x|u_best>| < dv2_div_overlap
+      ! or |E - E_best| > dv2_div_de). No test in the dv2_grace iterations
+      ! after such a restart.
+      if (n_grace > 0) then
+        n_grace = n_grace - 1
+      else if (n_best_rst < dv2_max_best_restarts) then
         do l = 1, N_st
-          if ((res_best(l) < 1.d-4) .and. (res(l) > dv2_div_factor*res_best(l))) diverged = .True.
+          if ((res_best(l) < 1.d-4) .and. (res(l) > dv2_div_factor*res_best(l))) then
+            n_high(l) = n_high(l) + 1
+          else
+            n_high(l) = 0
+          endif
+          if (n_high(l) >= dv2_div_iters) then
+            zz = (0.d0,0.d0)
+            !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(i) REDUCTION(+:zz)
+            do i = 1, sze
+              zz = zz + dconjg(u_best(i,l)) * xr(i,l)
+            enddo
+            !$OMP END PARALLEL DO
+            ov_best(l) = cdabs(zz)
+            div_st(l) = (ov_best(l) < dv2_div_overlap) .or. (cdabs(lsel(l) - l_best(l)) > dv2_div_de)
+            if (div_st(l)) diverged = .True.
+          endif
         enddo
       endif
       if (diverged) exit
@@ -694,14 +731,17 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
         U(1:sze,k) = U(1:sze,m+k)
       enddo
       do l = 1, N_st
-        if ((res_best(l) < 1.d-4) .and. (res(l) > dv2_div_factor*res_best(l))) then
+        if (div_st(l)) then
           U(1:sze,l) = u_best(1:sze,l)
           if (cs_dav_debug) then
-            write(6,'(A,I4,A,I2,A,ES10.2,A,ES10.2)') ' DV2 best restart cyc', itertot, ' st', l, &
-                '  residual', res(l), '  best', res_best(l)
+            write(6,'(A,I4,A,I2,A,ES10.2,A,ES10.2,A,F9.6,A,ES10.2)') ' DV2 best restart cyc', itertot, &
+                ' st', l, '  residual', res(l), '  best', res_best(l), '  |<x|u_best>|', ov_best(l), &
+                '  |E-E_best|', cdabs(lsel(l) - l_best(l))
           endif
         endif
       enddo
+      n_grace = dv2_grace
+      n_high  = 0
       call ortho_qr_complex(U,size(U,1),sze,b)
       call dv_lap(dv_t, 1, dv_w0)
       call H_S2_u_0_nstates_openmp_complex_cs(W,S_d,U,b,sze)
@@ -780,7 +820,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   endif
 
   if (cs_dav_debug) then
-    write(6,'(A,I4,A,L2,A,I4,A,3I6)') ' DV end  cycles', min(itertot, max(1,cs_dav_max_cycles)), &
+    write(6,'(A,I4,A,L2,A,I4,A,3I6)') ' DV end  cycles', min(itertot, max(1,cs_dav_max_cycles)+n_best_rst), &
         '  converged', converged, '  thick restarts', n_thick,                                &
         '  max-overlap rejected by S2 / Im / window', n_rej_s2, n_rej_im, n_rej_win
     write(6,'(A,I4)') ' DV2 best restarts', n_best_rst
@@ -806,6 +846,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   deallocate(U, W, S, S_d, h, sp, G, A, B_, Y, T, Q, q_s, c_ref, ev, lam, s2v)
   deallocate(ysel, ysel_prev, lsel, s2sel, u_ref, u_inp, xr, u_best, l_best, s2_best)
   deallocate(res, res_prev, res_best, ov, ere, fin, state_ok, s2_loose, im_bad, used, dup)
+  deallocate(ov_best, div_st, n_high)
   deallocate(iorder, sel, chosen, pass_of)
   FREE nthreads_davidson
 end

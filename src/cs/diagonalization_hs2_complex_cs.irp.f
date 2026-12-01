@@ -563,18 +563,12 @@ subroutine davidson_diag_hjj_sjj_complex(dets_in,u_in,H_jj,s2_out,energies,dim_i
 
       ! Diagonalize the projected Hamiltonian using the generalized eigenvalue problem
       ! h y = lambda s_tmp y
-      ! With do_qr_dav, U is orthonormalized by the Hermitian QR above, so
-      ! s_tmp = U^H U = Id up to round-off: the standard problem h y = lambda y
-      ! is solved with zgeev (right eigenvectors only, same sorting by real part
-      ! as lapack_zggev), several times faster than the QZ algorithm of zggev,
-      ! which also computed the unused left eigenvectors.
+      ! zggev is kept: the standard problem solved with zgeev (diag_general_complex)
+      ! was faster but crashed in the multithreaded MKL (SIGSEGV in zlatrs) on a
+      ! cold start of Be- at theta = 0.18.
       h_cp = h
       s_cp = s_tmp
-      if (do_qr_dav) then
-        call diag_general_complex(lambda,y,h_cp,size(h,1),shift2,info)
-      else
-        call lapack_zggev(h_cp,s_tmp,size(h,1),shift2,lambda,y_left,y,info)
-      endif
+      call lapack_zggev(h_cp,s_tmp,size(h,1),shift2,lambda,y_left,y,info)
 
        ! Normalization to have Y^* s_tmp Y = Id
        ! => y = 1/sqrt(y^* s_tmp y)

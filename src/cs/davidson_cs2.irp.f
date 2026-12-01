@@ -1,0 +1,1019 @@
+! Complex Davidson of the CS-CIPSI, version 2 (option cs_dav_2).
+!
+! Same interface and same outputs as davidson_diag_hjj_sjj_complex
+! (diagonalization_hs2_complex_cs.irp.f): N_st_diag Ritz vectors normalized
+! with the Hermitian product in u_in, their energies (electronic, as before)
+! and S2. The algorithm is the same (block Davidson with the diagonal
+! preconditioner, Rayleigh-Ritz in an orthonormal basis, same filters of the
+! state following), but the subspace is handled incrementally:
+!
+!   - only the new block is orthogonalized against the basis U (block
+!     classical Gram-Schmidt in two passes, QR of the block, one more pass),
+!     instead of a QR of the whole basis at each iteration;
+!   - the projected matrices U^H H U and U^H S2 U (and W^H W for the harmonic
+!     Ritz vectors) are extended by the new rows and columns only, and
+!     recomputed in full at each restart to limit the drift of the round-off;
+!   - the restart is a change of basis in the subspace (U Q, W Q, S Q with Q
+!     orthonormal): no H|u> product at the restart;
+!   - the overlaps of the state following are computed in the subspace from
+!     c = U^H u_ref, the references being normalized (overlaps <= 1);
+!   - the Ritz vector of smallest residual of each state is kept: if the
+!     residual grows by more than dv2_div_factor, the Davidson restarts from
+!     it (at most dv2_max_best_restarts times), and it is returned when the
+!     Davidson does not converge;
+!   - the subspace problem is solved by zggev without left eigenvectors.
+!
+! With cs_harmonic_ritz, the Ritz vectors of each state are the harmonic Ritz
+! vectors around a target sigma_l, the Hermitian Rayleigh quotient of u_fix
+! (input vectors of diagonalize_ci_cs): the candidates are the N_st_diag
+! harmonic Ritz values closest to sigma_l, and the state following chooses
+! among them (maximum overlap), or the closest one without state following.
+! The energy of a harmonic Ritz vector is its Hermitian Rayleigh quotient.
+!
+! Not supported (the option is ignored with a warning): cs_debug_state_following,
+! the c-normalized overlap (cs_sf_hermitian_overlap false), disk_based_davidson.
+
+
+subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_st_diag_in,Nint,converged,u_fix)
+  use bitmasks
+  implicit none
+  BEGIN_DOC
+  ! Complex Davidson for CS, version 2 (cs_dav_2). See the header of davidson_cs2.irp.f.
+  !
+  ! H_jj : diagonal of H_CS (electronic)
+  !
+  ! u_in : guess vectors, overwritten with the Ritz vectors (Hermitian norm)
+  !
+  ! u_fix : reference vectors of the state following with cs_sf_theta_ref and
+  ! targets of cs_harmonic_ritz and cs_sf_window
+  END_DOC
+  integer, intent(in)           :: dim_in, sze, N_st, N_st_diag_in, Nint
+  integer(bit_kind), intent(in) :: dets_in(Nint,2,sze)
+  complex*16, intent(in)        :: H_jj(sze)
+  complex*16, intent(inout)     :: s2_out(N_st_diag_in)
+  complex*16, intent(inout)     :: u_in(dim_in,N_st_diag_in)
+  complex*16, intent(out)       :: energies(N_st_diag_in)
+  logical, intent(inout)        :: converged
+  complex*16, intent(in)        :: u_fix(dim_in,N_st)
+
+  double precision, parameter   :: dv2_div_factor = 1.d2
+  integer, parameter            :: dv2_max_best_restarts = 2
+
+  integer                       :: b, itermax, mmax, ncol, m, m1, m_prev, nq, nsel, msub
+  integer                       :: iter, itertot, i, j, k, kk, l, p, info, n_best_rst
+  integer                       :: nproc_target, maxab, kbest, lbest, idx0, nnear, nacc
+  integer                       :: quota, nextra, n_rej_s2, n_rej_im, n_rej_win, n_thick
+  double precision              :: r1, r2, rss, sc, best, thr
+  complex*16                    :: e_nuc, zz, d, shift
+  logical                       :: window_on, relax_on, thick, diverged, winok
+  character*(16384)             :: write_buffer
+  character*(16)                :: dv_why
+  double precision              :: to_print(5,N_st)
+
+  complex*16, allocatable       :: U(:,:), W(:,:), S_d(:,:)
+  complex*8,  allocatable       :: S(:,:), q_s(:,:)
+  complex*16, allocatable       :: h(:,:), sp(:,:), G(:,:), c_ref(:,:), u_ref(:,:), u_inp(:,:)
+  complex*16, allocatable       :: A(:,:), B_(:,:), Y(:,:), T(:,:), Q(:,:), ev(:), lam(:), s2v(:)
+  complex*16, allocatable       :: ysel(:,:), ysel_prev(:,:), lsel(:), s2sel(:)
+  complex*16, allocatable       :: xr(:,:), u_best(:,:), l_best(:), s2_best(:), u_wr(:,:), w_wr(:,:), s_wr(:,:)
+  double precision, allocatable :: res(:), res_prev(:), res_best(:), ov(:,:), ere(:)
+  logical, allocatable          :: fin(:), state_ok(:), s2_loose(:), im_bad(:), used(:), dup(:)
+  integer, allocatable          :: iorder(:), sel(:), chosen(:), pass_of(:)
+  complex*16                    :: sigma(N_st), e_ref_tot(N_st)
+
+  double precision              :: dv_t(8), dv_tc(8), dv_w0
+  integer                       :: n_hu
+
+  logical, external             :: qp_stop, dv2_accept
+  double precision, external    :: dbg_sf_ovh
+
+  include 'constants.include.F'
+
+  b = N_st_diag_in
+  if (b*3 > sze) then
+    print *,  'error in Davidson :'
+    print *,  'Increase n_det_max_full to ', b*3
+    stop -1
+  endif
+
+  PROVIDE nuclear_repulsion expected_s2 psi_bilinear_matrix_order psi_bilinear_matrix_order_reverse threshold_davidson_pt2 threshold_davidson_from_pt2 theta_cs
+
+  ! Same maximum size of the subspace as the former Davidson: itermax-1 blocks
+  itermax = max(2,min(davidson_sze_max, sze/b))+1
+  e_nuc = dcmplx(dcos(theta_cs), -dsin(theta_cs)) * dcmplx(nuclear_repulsion, 0d0)
+
+  call write_time(6)
+  write(6,'(A)') ''
+  write(6,'(A)') 'Davidson Diagonalization (cs_dav_2)'
+  write(6,'(A)') '-----------------------------------'
+  write(6,'(A)') ''
+  if (cs_debug_state_following) print *, 'cs_dav_2: cs_debug_state_following is not supported, ignored'
+  if (.not. cs_sf_hermitian_overlap) print *, 'cs_dav_2: the overlaps of the state following are Hermitian'
+
+  ! Memory: U, W (complex*16) and S (complex*8) with ncol = (itermax-1)*b + 2*b
+  ! columns (two blocks of work space for the Ritz vectors and the restart)
+  nproc_target = nproc
+  maxab = max(N_det_alpha_unique, N_det_beta_unique)+1
+  call resident_memory(rss)
+  do
+    ncol = (itermax-1)*b + 2*b
+    r1 = 8.d0 * ( 2.d0*2.d0*dble(sze)*ncol            &! U, W
+                + 1.d0*dble(sze)*ncol                 &! S
+                + 2.d0*dble(sze)*(b + 5*N_st)         &! S_d, xr, u_best, u_ref, u_inp, u_wr
+                + 2.d0*8.d0*dble(ncol)**2             &! h, sp, G, A, B_, Y, T + zggev
+                + 2.d0*6.d0*dble(b)*N_det             &! u_t, v_t, s_t in H_S2_u_0
+                + 0.5d0*maxab                         &
+                + nproc_target*(1.d0*N_int*maxab + 3.5d0*maxab) ) / 1024.d0**3
+    if (nproc_target == 0) then
+      call check_mem(r1,irp_here)
+      nproc_target = 1
+      exit
+    endif
+    if (r1+rss < qp_max_mem) exit
+    if (itermax > 3) then
+      itermax = itermax - 1
+    else
+      nproc_target = nproc_target - 1
+    endif
+  enddo
+  nthreads_davidson = nproc_target
+  TOUCH nthreads_davidson
+  mmax = (itermax-1)*b
+  ncol = mmax + 2*b
+
+  call write_int(6,N_st,'Number of states')
+  call write_int(6,b,'Number of states in diagonalization')
+  call write_int(6,sze,'Number of determinants')
+  call write_int(6,nproc_target,'Number of threads for diagonalization')
+  call write_int(6,mmax,'Maximum size of the subspace')
+  call write_double(6, r1, 'Memory(Gb)')
+  if (cs_harmonic_ritz) print *, 'cs_dav_2: harmonic Ritz vectors around the energy of u_fix'
+
+  write(6,'(A)') ''
+  write_buffer = '======'
+  do i=1,N_st
+    write_buffer = trim(write_buffer)//' ================ ================ ========== ========== =========='
+  enddo
+  write(6,'(A)') write_buffer(1:6+41*N_st*2)
+  write_buffer = ' Iter'
+  do i=1,N_st
+    write_buffer = trim(write_buffer)//'       Energy                           S^2                Residual             '
+  enddo
+  write(6,'(A)') write_buffer(1:6+41*N_st*2)
+  write_buffer = '======'
+  do i=1,N_st
+    write_buffer = trim(write_buffer)//' ================ ================ ========== ========== =========='
+  enddo
+  write(6,'(A)') write_buffer(1:6+41*N_st*2)
+
+  allocate(U(sze,ncol), W(sze,ncol), S(sze,ncol), S_d(sze,b))
+  allocate(h(ncol,ncol), sp(ncol,ncol), A(ncol,ncol), B_(ncol,ncol), Y(ncol,ncol), T(ncol,ncol))
+  if (cs_harmonic_ritz) then
+    allocate(G(ncol,ncol))
+  else
+    allocate(G(1,1))
+  endif
+  allocate(Q(ncol,2*b), q_s(ncol,2*b), c_ref(ncol,N_st), ev(ncol), lam(ncol), s2v(ncol))
+  allocate(ysel(ncol,b), ysel_prev(ncol,b), lsel(b), s2sel(b))
+  allocate(u_ref(sze,N_st), u_inp(sze,N_st), xr(sze,N_st), u_best(sze,N_st), l_best(N_st), s2_best(N_st))
+  allocate(res(b), res_prev(N_st), res_best(N_st), ov(ncol,N_st), ere(ncol))
+  allocate(fin(ncol), state_ok(ncol), s2_loose(ncol), im_bad(ncol), used(ncol), dup(ncol))
+  allocate(iorder(ncol), sel(b), chosen(N_st), pass_of(N_st))
+
+  converged  = .False.
+  window_on  = (cs_sf_window > 0.d0) .and. state_following
+  relax_on   = cs_sf_guard .or. window_on .or. (cs_sf_s2_tol < 0.6d0)
+  n_rej_s2   = 0
+  n_rej_im   = 0
+  n_rej_win  = 0
+  n_thick    = 0
+  n_best_rst = 0
+  res_prev   = huge(1.d0)
+  res_best   = huge(1.d0)
+  dv_t = 0.d0
+  n_hu = 0
+  call wall_time(dv_w0)
+
+  ! Guess: same random completion as the former Davidson
+  ! ----------------------------------------------------
+  do l = 1, N_st
+    u_inp(1:sze,l) = u_in(1:sze,l)
+  enddo
+  do k=N_st+1,b
+    if (cs_dav_retry_ritz) then
+      if (maxval(cdabs(u_in(1:sze,k))) > 0.d0) cycle
+    endif
+    do i=1,sze
+      call random_number(r1)
+      call random_number(r2)
+      r1 = dsqrt(-2.d0*dlog(r1))
+      r2 = dtwo_pi*r2
+      u_in(i,k) = dcmplx(r1*dcos(r2),0d0) * u_in(i,k-N_st)
+    enddo
+    u_in(k,k) = u_in(k,k) + (10.d0,0d0)
+  enddo
+
+  ! References of the state following, normalized: u_fix (cs_sf_theta_ref),
+  ! or the input vectors (cs_sf_fixed_ref, and the first cycle otherwise; then
+  ! the Ritz vectors of the last restart)
+  do l = 1, N_st
+    if (cs_sf_theta_ref) then
+      u_ref(1:sze,l) = u_fix(1:sze,l)
+    else
+      u_ref(1:sze,l) = u_in(1:sze,l)
+    endif
+    call normalize_complex(u_ref(1,l),sze)
+  enddo
+
+  ! Targets: Hermitian Rayleigh quotient of u_fix (cs_harmonic_ritz, cs_sf_window)
+  sigma = (0.d0,0.d0)
+  e_ref_tot = (0.d0,0.d0)
+  if (cs_harmonic_ritz .or. window_on) then
+    allocate(u_wr(sze,N_st), w_wr(sze,N_st), s_wr(sze,N_st))
+    u_wr(1:sze,1:N_st) = u_fix(1:sze,1:N_st)
+    call H_S2_u_0_nstates_openmp_complex_cs(w_wr,s_wr,u_wr,N_st,sze)
+    n_hu += N_st
+    do l = 1, N_st
+      sigma(l) = sum(dconjg(u_wr(1:sze,l)) * w_wr(1:sze,l)) / sum(dconjg(u_wr(1:sze,l)) * u_wr(1:sze,l))
+      e_ref_tot(l) = sigma(l) + e_nuc
+      if (cs_dav_debug) then
+        write(6,'(A,I3,A,2F18.10,A,ES10.2)') ' DV window state', l, '  E_ref =', e_ref_tot(l), &
+            '  half-width =', cs_sf_window
+      endif
+    enddo
+    deallocate(u_wr, w_wr, s_wr)
+  endif
+
+  ! First basis: guess vectors, orthonormalized, with their H and S2 products
+  do k = 1, b
+    U(1:sze,k) = u_in(1:sze,k)
+  enddo
+  call ortho_qr_complex(U,size(U,1),sze,b)
+  call dv_lap(dv_t, 1, dv_w0)
+  call H_S2_u_0_nstates_openmp_complex_cs(W,S_d,U,b,sze)
+  n_hu += b
+  do k = 1, b
+    S(1:sze,k) = cmplx(real(dble(S_d(1:sze,k))), real(dimag(S_d(1:sze,k))))
+  enddo
+  call dv_lap(dv_t, 2, dv_w0)
+  m = b
+  call dv2_full_proj(U, W, S, S_d, sze, m, b, h, sp, G, size(h,1), cs_harmonic_ritz, u_ref, N_st, c_ref)
+  call dv_lap(dv_t, 4, dv_w0)
+
+  itertot = 0
+  do while (.not. converged)
+    itertot = itertot + 1
+    if (itertot > max(1,cs_dav_max_cycles)) exit
+    dv_tc = dv_t
+    iter = 0
+    diverged = .False.
+
+    do
+      iter = iter + 1
+
+      ! Subspace problem and selection of the Ritz vectors (ysel, b columns)
+      ! --------------------------------------------------------------------
+      if (.not. cs_harmonic_ritz) then
+
+        A(1:m,1:m) = h(1:m,1:m)
+        B_(1:m,1:m) = (0.d0,0.d0)
+        do k = 1, m
+          B_(k,k) = (1.d0,0.d0)
+        enddo
+        call dv2_zggev(A, B_, size(A,1), m, ev, Y, size(Y,1), fin, info)
+        call dv2_ritz_values(m, h, sp, size(h,1), Y, size(Y,1), lam, s2v, T, size(T,1))
+        call dv2_filters(m, lam, s2v, e_nuc, state_ok, s2_loose, im_bad)
+        call dv_lap(dv_t, 5, dv_w0)
+
+        if (state_following) then
+          call zgemm('C','N', m, N_st, m, (1.d0,0.d0), Y, size(Y,1), c_ref, size(c_ref,1), &
+              (0.d0,0.d0), T, size(T,1))
+          do l = 1, N_st
+            do k = 1, m
+              ov(k,l) = cdabs(T(k,l))
+            enddo
+          enddo
+        endif
+
+        ! Candidates by increasing real part of the energy
+        do k = 1, m
+          iorder(k) = k
+          ere(k) = dble(lam(k))
+          if (.not. fin(k)) ere(k) = huge(1.d0)
+        enddo
+        call dsort(ere, iorder, m)
+
+        ! Global assignment: the pair (Ritz vector, state) of largest overlap
+        ! first (lowest energy first without state following), a vector is
+        ! never given to two states. The filters are relaxed pass by pass for
+        ! the states left without a candidate.
+        chosen = 0
+        pass_of = 0
+        used(1:m) = .False.
+        do p = 1, 5
+          do
+            best = -huge(1.d0)
+            kbest = 0
+            lbest = 0
+            do l = 1, N_st
+              if (chosen(l) /= 0) cycle
+              do kk = 1, m
+                k = iorder(kk)
+                if (used(k) .or. (.not. fin(k))) cycle
+                winok = .True.
+                if (window_on) winok = (cdabs(lam(k) + e_nuc - e_ref_tot(l)) <= cs_sf_window)
+                if (.not. dv2_accept(p, state_ok(k), s2_loose(k), im_bad(k), winok)) cycle
+                if (state_following) then
+                  sc = ov(k,l)
+                else
+                  sc = -dble(kk)
+                endif
+                if (sc > best) then
+                  best = sc
+                  kbest = k
+                  lbest = l
+                endif
+              enddo
+            enddo
+            if (kbest == 0) exit
+            chosen(lbest) = kbest
+            used(kbest) = .True.
+            pass_of(lbest) = p
+          enddo
+          if (minval(chosen) > 0) exit
+          if ((p == 1) .and. (.not. relax_on)) then
+            print *, 'cs_dav_2: no candidate passes the filters for some state; filters relaxed'
+          endif
+        enddo
+
+        ! cs_dav_debug: candidate of maximum overlap without filter
+        if (cs_dav_debug .and. state_following) then
+          do l = 1, N_st
+            best = -1.d0
+            idx0 = 0
+            do k = 1, m
+              if (.not. fin(k)) cycle
+              if (any(chosen(1:N_st) == k) .and. (chosen(l) /= k)) cycle
+              if (ov(k,l) > best) then
+                best = ov(k,l)
+                idx0 = k
+              endif
+            enddo
+            if ((idx0 > 0) .and. (idx0 /= chosen(l))) then
+              call dv2_why(idx0, l, lam, state_ok, im_bad, window_on, e_nuc, e_ref_tot, N_st, &
+                  dv_why, n_rej_s2, n_rej_im, n_rej_win)
+              write(6,'(A,I4,A,I3,A,I2,A,2F16.10,A,F8.5,A,A)') ' DV reject cyc', itertot,  &
+                  ' it', iter, ' st', l, '  max-overlap E =', lam(idx0) + e_nuc,           &
+                  '  |ov| =', ov(idx0,l), '  filters:', trim(dv_why)
+              if (chosen(l) > 0) then
+                write(6,'(A,I4,A,I3,A,I2,A,2F16.10,A,F8.5)') ' DV chosen cyc', itertot,   &
+                    ' it', iter, ' st', l, '  E =', lam(chosen(l)) + e_nuc, '  |ov| =', ov(chosen(l),l)
+              endif
+            endif
+          enddo
+        endif
+
+        ! Order: the states, then the other vectors that pass the filters by
+        ! increasing energy, then the remaining ones
+        nsel = 0
+        do l = 1, N_st
+          nsel += 1
+          sel(nsel) = max(1,chosen(l))
+        enddo
+        do kk = 1, m
+          if (nsel == b) exit
+          k = iorder(kk)
+          if (used(k) .or. (.not. state_ok(k)) .or. (.not. fin(k))) cycle
+          nsel += 1
+          sel(nsel) = k
+          used(k) = .True.
+        enddo
+        do kk = 1, m
+          if (nsel == b) exit
+          k = iorder(kk)
+          if (used(k)) cycle
+          nsel += 1
+          sel(nsel) = k
+          used(k) = .True.
+        enddo
+        do j = 1, b
+          ysel(1:m,j) = Y(1:m,sel(j))
+          lsel(j)  = lam(sel(j))
+          s2sel(j) = s2v(sel(j))
+        enddo
+
+      else
+
+        ! Harmonic Ritz vectors around sigma_l, one problem per state:
+        ! V^H V y = mu V^H U y with V = (H - sigma) U, theta = sigma + mu
+        !   V^H V = W^H W - conj(sigma) U^H W - sigma W^H U + |sigma|^2
+        !   V^H U = W^H U - conj(sigma)
+        quota  = (b - N_st) / N_st
+        nextra = N_st
+        do l = 1, N_st
+          do j = 1, m
+            do i = 1, m
+              A(i,j)  = G(i,j) - dconjg(sigma(l))*h(i,j) - sigma(l)*dconjg(h(j,i))
+              B_(i,j) = dconjg(h(j,i))
+            enddo
+            A(j,j)  = A(j,j) + dcmplx(cdabs(sigma(l))**2, 0.d0)
+            B_(j,j) = B_(j,j) - dconjg(sigma(l))
+          enddo
+          call dv2_zggev(A, B_, size(A,1), m, ev, Y, size(Y,1), fin, info)
+          call dv2_ritz_values(m, h, sp, size(h,1), Y, size(Y,1), lam, s2v, T, size(T,1))
+          call dv2_filters(m, lam, s2v, e_nuc, state_ok, s2_loose, im_bad)
+          call dv_lap(dv_t, 5, dv_w0)
+
+          ! Candidates by increasing distance |mu| to the target
+          do k = 1, m
+            iorder(k) = k
+            ere(k) = cdabs(ev(k))
+            if (.not. fin(k)) ere(k) = huge(1.d0)
+          enddo
+          call dsort(ere, iorder, m)
+          call zgemm('C','N', m, 1, m, (1.d0,0.d0), Y, size(Y,1), c_ref(1,l), size(c_ref,1), &
+              (0.d0,0.d0), T, size(T,1))
+          do k = 1, m
+            ov(k,l) = cdabs(T(k,1))
+            ! Not a copy of the vector already chosen for a previous state
+            dup(k) = .False.
+            do j = 1, l-1
+              zz = sum(dconjg(ysel(1:m,j)) * Y(1:m,k))
+              if (cdabs(zz) > 0.9d0) dup(k) = .True.
+            enddo
+          enddo
+
+          chosen(l) = 0
+          do p = 1, 5
+            nnear = min(m, b)
+            nacc = 0
+            best = -huge(1.d0)
+            do kk = 1, m
+              k = iorder(kk)
+              if ((.not. fin(k)) .or. dup(k)) cycle
+              winok = .True.
+              if (window_on) winok = (cdabs(lam(k) + e_nuc - e_ref_tot(l)) <= cs_sf_window)
+              if (.not. dv2_accept(p, state_ok(k), s2_loose(k), im_bad(k), winok)) cycle
+              nacc += 1
+              if (nacc > nnear) exit
+              if (state_following) then
+                sc = ov(k,l)
+              else
+                sc = -dble(kk)
+              endif
+              if (sc > best) then
+                best = sc
+                chosen(l) = k
+              endif
+            enddo
+            pass_of(l) = p
+            if (chosen(l) > 0) exit
+          enddo
+          if (chosen(l) == 0) chosen(l) = iorder(1)
+
+          if (cs_dav_debug .and. state_following) then
+            best = -1.d0
+            idx0 = 0
+            do k = 1, m
+              if ((.not. fin(k)) .or. dup(k)) cycle
+              if (ov(k,l) > best) then
+                best = ov(k,l)
+                idx0 = k
+              endif
+            enddo
+            if ((idx0 > 0) .and. (idx0 /= chosen(l))) then
+              call dv2_why(idx0, l, lam, state_ok, im_bad, window_on, e_nuc, e_ref_tot, N_st, &
+                  dv_why, n_rej_s2, n_rej_im, n_rej_win)
+              write(6,'(A,I4,A,I3,A,I2,A,2F16.10,A,F8.5,A,A)') ' DV reject cyc', itertot,  &
+                  ' it', iter, ' st', l, '  max-overlap E =', lam(idx0) + e_nuc,           &
+                  '  |ov| =', ov(idx0,l), '  filters:', trim(dv_why)//' or far from sigma'
+              write(6,'(A,I4,A,I3,A,I2,A,2F16.10,A,F8.5)') ' DV chosen cyc', itertot,     &
+                  ' it', iter, ' st', l, '  E =', lam(chosen(l)) + e_nuc, '  |ov| =', ov(chosen(l),l)
+            endif
+          endif
+
+          ysel(1:m,l) = Y(1:m,chosen(l))
+          lsel(l)  = lam(chosen(l))
+          s2sel(l) = s2v(chosen(l))
+
+          ! Extra vectors of the block: next candidates closest to sigma_l
+          j = quota
+          if (l == 1) j = j + (b - N_st) - quota*N_st
+          do kk = 1, m
+            if (j == 0) exit
+            k = iorder(kk)
+            if ((k == chosen(l)) .or. (.not. fin(k)) .or. dup(k)) cycle
+            nextra += 1
+            ysel(1:m,nextra) = Y(1:m,k)
+            lsel(nextra)  = lam(k)
+            s2sel(nextra) = s2v(k)
+            j = j - 1
+          enddo
+        enddo
+        ! Fewer finite candidates than needed (small m): completed with random
+        ! coefficients, orthonormalized at the restart or by the expansion
+        do j = nextra+1, b
+          do i = 1, m
+            call random_number(r1)
+            ysel(i,j) = dcmplx(r1-0.5d0, 0.d0)
+          enddo
+          zz = dcmplx(dsqrt(dble(sum(dconjg(ysel(1:m,j))*ysel(1:m,j)))), 0.d0)
+          ysel(1:m,j) = ysel(1:m,j) / zz
+          lsel(j)  = sum(dconjg(ysel(1:m,j)) * matmul(h(1:m,1:m), ysel(1:m,j)))
+          s2sel(j) = sum(dconjg(ysel(1:m,j)) * matmul(sp(1:m,1:m), ysel(1:m,j)))
+        enddo
+
+      endif
+
+      do l = 1, N_st
+        if (pass_of(l) > 1) then
+          write(6,'(A,I2,A,I2)') ' cs_dav_2: filters relaxed for state', l, ' : pass', pass_of(l)
+        endif
+      enddo
+      call dv_lap(dv_t, 6, dv_w0)
+
+      ! Ritz vectors X = U ysel (work columns m+1:m+b of U), W ysel, and the
+      ! preconditioned residuals (in S_d)
+      ! -------------------------------------------------------------------
+      call zgemm('N','N', sze, b, m, (1.d0,0.d0), U, size(U,1), ysel, size(ysel,1), &
+          (0.d0,0.d0), U(1,m+1), size(U,1))
+      call zgemm('N','N', sze, b, m, (1.d0,0.d0), W, size(W,1), ysel, size(ysel,1), &
+          (0.d0,0.d0), W(1,m+1), size(W,1))
+      do l = 1, N_st
+        xr(1:sze,l) = U(1:sze,m+l)
+      enddo
+
+      !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(i,k,d,shift)
+      do k = 1, b
+        shift = lsel(k)
+        ! Harmonic Ritz: preconditioner centred on the target while the residual is large
+        if (cs_harmonic_ritz .and. (k <= N_st)) then
+          if (res_prev(k) > 1.d-3) shift = sigma(k)
+        endif
+        do i = 1, sze
+          d = H_jj(i) - shift
+          if (dabs(dble(d)) < 1.d-2) d = dcmplx(dsign(1.d-2, dble(d)), dimag(d))
+          S_d(i,k) = (lsel(k) * U(i,m+k) - W(i,m+k)) / d
+        enddo
+      enddo
+      !$OMP END PARALLEL DO
+
+      do k = 1, N_st
+        res(k) = sum(dble(S_d(1:sze,k))**2 + dimag(S_d(1:sze,k))**2)
+        to_print(1,k) = dble(lsel(k) + e_nuc)
+        to_print(2,k) = dimag(lsel(k) + e_nuc)
+        to_print(3,k) = dble(s2sel(k))
+        to_print(4,k) = dimag(s2sel(k))
+        to_print(5,k) = res(k)
+        res_prev(k) = res(k)
+        ! Best Ritz vector of the state
+        if (res(k) < res_best(k)) then
+          res_best(k) = res(k)
+          u_best(1:sze,k) = xr(1:sze,k)
+          l_best(k)  = lsel(k)
+          s2_best(k) = s2sel(k)
+        endif
+      enddo
+      call dv_lap(dv_t, 7, dv_w0)
+
+      if ((itertot > 1) .and. (iter == 1)) then
+        continue
+      else
+        write(*,'(1X,I3,1X,100(1X,F16.10,1X,F16.10,1X,ES10.2,1X,ES10.2,1X,ES10.2))') iter-1, to_print(1:5,1:N_st)
+      endif
+
+      if (iter > 1) then
+        if (threshold_davidson_from_pt2) then
+          thr = threshold_davidson_pt2
+        else
+          thr = threshold_davidson
+        endif
+        converged = maxval(res(1:N_st)) < thr
+      endif
+      if (maxval(res(1:N_st)) > 1.d8) then
+        print *, 'Davidson failed'
+        stop -1
+      endif
+      if (.not. converged) then
+        if (qp_stop()) converged = .True.
+      endif
+
+      if (converged) then
+        do k = 1, b
+          u_in(1:sze,k) = U(1:sze,m+k)
+          energies(k) = lsel(k)
+          s2_out(k)   = s2sel(k)
+        enddo
+        exit
+      endif
+
+      ! Divergence after a near convergence: restart from the best vectors
+      if (n_best_rst < dv2_max_best_restarts) then
+        do l = 1, N_st
+          if ((res_best(l) < 1.d-4) .and. (res(l) > dv2_div_factor*res_best(l))) diverged = .True.
+        enddo
+      endif
+      if (diverged) exit
+
+      ! Restart when the next block does not fit
+      if (m + b > mmax) exit
+
+      ! Expansion of the subspace by the new block
+      ! ------------------------------------------
+      m_prev = m
+      ysel_prev(1:m,1:b) = ysel(1:m,1:b)
+      do k = 1, b
+        U(1:sze,m+k) = S_d(1:sze,k)
+      enddo
+      call dv2_orthonormalize_block(U, size(U,1), sze, m, b)
+      call dv_lap(dv_t, 1, dv_w0)
+
+      call H_S2_u_0_nstates_openmp_complex_cs(W(1,m+1),S_d,U(1,m+1),b,sze)
+      n_hu += b
+      do k = 1, b
+        S(1:sze,m+k) = cmplx(real(dble(S_d(1:sze,k))), real(dimag(S_d(1:sze,k))))
+      enddo
+      call dv_lap(dv_t, 2, dv_w0)
+
+      ! New columns and rows of U^H S2 U (S2 is Hermitian)
+      m1 = m + b
+      call zgemm('C','N', m1, b, sze, (1.d0,0.d0), U, size(U,1), S_d, size(S_d,1), &
+          (0.d0,0.d0), sp(1,m+1), size(sp,1))
+      do j = 1, m
+        do i = m+1, m1
+          sp(i,j) = dconjg(sp(j,i))
+        enddo
+      enddo
+      call dv_lap(dv_t, 3, dv_w0)
+
+      ! New columns and rows of U^H H U, W^H W and U^H u_ref
+      call zgemm('C','N', m1, b, sze, (1.d0,0.d0), U, size(U,1), W(1,m+1), size(W,1), &
+          (0.d0,0.d0), h(1,m+1), size(h,1))
+      call zgemm('C','N', b, m, sze, (1.d0,0.d0), U(1,m+1), size(U,1), W, size(W,1), &
+          (0.d0,0.d0), h(m+1,1), size(h,1))
+      if (cs_harmonic_ritz) then
+        call zgemm('C','N', m1, b, sze, (1.d0,0.d0), W, size(W,1), W(1,m+1), size(W,1), &
+            (0.d0,0.d0), G(1,m+1), size(G,1))
+        do j = 1, m
+          do i = m+1, m1
+            G(i,j) = dconjg(G(j,i))
+          enddo
+        enddo
+      endif
+      call zgemm('C','N', b, N_st, sze, (1.d0,0.d0), U(1,m+1), size(U,1), u_ref, size(u_ref,1), &
+          (0.d0,0.d0), c_ref(m+1,1), size(c_ref,1))
+      m = m1
+      call dv_lap(dv_t, 4, dv_w0)
+
+    enddo
+
+    if (converged) exit
+
+    ! Restart
+    ! -------
+    msub = m
+    ! Ritz vectors of this cycle, returned if the Davidson stops here
+    do k = 1, b
+      u_in(1:sze,k) = U(1:sze,m+k)
+      energies(k) = lsel(k)
+      s2_out(k)   = s2sel(k)
+    enddo
+    ! Reference of the state following: the Ritz vectors of the last restart
+    if (.not. (cs_sf_theta_ref .or. cs_sf_fixed_ref)) then
+      do l = 1, N_st
+        u_ref(1:sze,l) = U(1:sze,m+l)
+        call normalize_complex(u_ref(1,l),sze)
+      enddo
+    endif
+
+    if (diverged) then
+      ! New basis: Ritz vectors, the diverging states replaced by their best
+      ! vector; H and S2 applied again (b products)
+      n_best_rst += 1
+      do k = 1, b
+        U(1:sze,k) = U(1:sze,m+k)
+      enddo
+      do l = 1, N_st
+        if ((res_best(l) < 1.d-4) .and. (res(l) > dv2_div_factor*res_best(l))) then
+          U(1:sze,l) = u_best(1:sze,l)
+          if (cs_dav_debug) then
+            write(6,'(A,I4,A,I2,A,ES10.2,A,ES10.2)') ' DV2 best restart cyc', itertot, ' st', l, &
+                '  residual', res(l), '  best', res_best(l)
+          endif
+        endif
+      enddo
+      call ortho_qr_complex(U,size(U,1),sze,b)
+      call dv_lap(dv_t, 1, dv_w0)
+      call H_S2_u_0_nstates_openmp_complex_cs(W,S_d,U,b,sze)
+      n_hu += b
+      do k = 1, b
+        S(1:sze,k) = cmplx(real(dble(S_d(1:sze,k))), real(dimag(S_d(1:sze,k))))
+      enddo
+      call dv_lap(dv_t, 2, dv_w0)
+      nq = b
+      thick = .False.
+    else
+      ! Change of basis in the subspace: Q = orthonormalized (ysel, previous
+      ! ysel with cs_dav_thick_restart), U Q, W Q, S Q
+      thick = cs_dav_thick_restart .and. (iter >= 2)
+      nq = b
+      Q(1:m,1:b) = ysel(1:m,1:b)
+      if (thick) then
+        Q(1:m,b+1:2*b) = (0.d0,0.d0)
+        Q(1:m_prev,b+1:2*b) = ysel_prev(1:m_prev,1:b)
+        nq = 2*b
+        n_thick += 1
+      endif
+      call ortho_qr_complex(Q,size(Q,1),m,nq)
+      q_s(1:m,1:nq) = cmplx(real(dble(Q(1:m,1:nq))), real(dimag(Q(1:m,1:nq))))
+      call zgemm('N','N', sze, nq, m, (1.d0,0.d0), U, size(U,1), Q, size(Q,1), &
+          (0.d0,0.d0), U(1,m+1), size(U,1))
+      call zgemm('N','N', sze, nq, m, (1.d0,0.d0), W, size(W,1), Q, size(Q,1), &
+          (0.d0,0.d0), W(1,m+1), size(W,1))
+      call cgemm('N','N', sze, nq, m, (1.,0.), S, size(S,1), q_s, size(q_s,1), &
+          (0.,0.), S(1,m+1), size(S,1))
+      !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(i,k)
+      do k = 1, nq
+        do i = 1, sze
+          U(i,k) = U(i,m+k)
+          W(i,k) = W(i,m+k)
+          S(i,k) = S(i,m+k)
+        enddo
+      enddo
+      !$OMP END PARALLEL DO
+    endif
+    m = nq
+    ! Projections recomputed in full (round-off of the incremental updates)
+    call dv2_full_proj(U, W, S, S_d, sze, m, b, h, sp, G, size(h,1), cs_harmonic_ritz, u_ref, N_st, c_ref)
+    call dv_lap(dv_t, 8, dv_w0)
+
+    if (cs_dav_debug) then
+      write(6,'(A,I4,A,I3,A,I5,A,L2,A,100ES10.2)') ' DV restart cyc', itertot, '  iterations', iter, &
+          '  subspace', msub, '  thick', thick, '  residuals', (res(l), l=1,N_st)
+      write(6,'(A,I4,A,8F9.1,A,F10.1)') ' DV time cyc', itertot,                                   &
+          '  QR Hu S2proj Hproj eig follow resid restart (s):', dv_t(1:8) - dv_tc(1:8),            &
+          '  total', sum(dv_t(1:8) - dv_tc(1:8))
+      do l = 1, N_st
+        write(6,'(A,I4,A,I2,A,F10.7)') ' DV restart cyc', itertot, ' st', l,                         &
+            '  |<u|u_input>| =', dbg_sf_ovh(u_in(1,l), u_inp(1,l), sze)
+        if (cs_sf_theta_ref) then
+          write(6,'(A,I4,A,I2,A,F10.7)') ' DV restart cyc', itertot, ' st', l,                       &
+              '  |<u|u_theta_ref>| =', dbg_sf_ovh(u_in(1,l), u_fix(1,l), sze)
+        endif
+      enddo
+    endif
+
+  enddo
+
+  ! Not converged: the best Ritz vector of each state is returned if its
+  ! residual is smaller than the one of the last vector
+  if (.not. converged) then
+    do l = 1, N_st
+      if (res_best(l) < res(l)) then
+        u_in(1:sze,l) = u_best(1:sze,l)
+        energies(l) = l_best(l)
+        s2_out(l)   = s2_best(l)
+        write(6,'(A,I2,A,ES10.2,A,ES10.2)') ' cs_dav_2: not converged, best vector returned for state', l, &
+            '  residual', res_best(l), '  last', res(l)
+      endif
+    enddo
+  endif
+
+  if (cs_dav_debug) then
+    write(6,'(A,I4,A,L2,A,I4,A,3I6)') ' DV end  cycles', min(itertot, max(1,cs_dav_max_cycles)), &
+        '  converged', converged, '  thick restarts', n_thick,                                &
+        '  max-overlap rejected by S2 / Im / window', n_rej_s2, n_rej_im, n_rej_win
+    write(6,'(A,I4)') ' DV2 best restarts', n_best_rst
+    call dv_lap(dv_t, 8, dv_w0)
+    write(6,'(A,8F10.1,A,F11.1)') ' DV time end  QR Hu S2proj Hproj eig follow resid restart (s):', &
+        dv_t(1:8), '  total', sum(dv_t(1:8))
+    if (sum(dv_t(1:8)) > 0.d0) then
+      write(6,'(A,8F6.1)') ' DV time end  (% of total)                                       ', &
+          100.d0 * dv_t(1:8) / sum(dv_t(1:8))
+    endif
+    write(6,'(A,I8,A,F10.3)') ' DV time end  H|u> products', n_hu, '  s per product (Davidson total)', &
+        sum(dv_t(1:8)) / dble(max(1,n_hu))
+  endif
+
+  write_buffer = '======'
+  do i=1,N_st
+    write_buffer = trim(write_buffer)//' ================ ================ ========== ========== =========='
+  enddo
+  write(6,'(A)') trim(write_buffer)
+  write(6,'(A)') ''
+  call write_time(6)
+
+  deallocate(U, W, S, S_d, h, sp, G, A, B_, Y, T, Q, q_s, c_ref, ev, lam, s2v)
+  deallocate(ysel, ysel_prev, lsel, s2sel, u_ref, u_inp, xr, u_best, l_best, s2_best)
+  deallocate(res, res_prev, res_best, ov, ere, fin, state_ok, s2_loose, im_bad, used, dup)
+  deallocate(iorder, sel, chosen, pass_of)
+  FREE nthreads_davidson
+end
+
+
+subroutine dv2_full_proj(U, W, S, S_d, sze, m, b, h, sp, G, ldh, harmonic, u_ref, N_st, c_ref)
+  implicit none
+  BEGIN_DOC
+  ! cs_dav_2: projections on the m first vectors of U: h = U^H W, sp = U^H S2 U
+  ! (S converted to double precision by blocks of b columns in S_d),
+  ! G = W^H W (harmonic Ritz vectors) and c_ref = U^H u_ref
+  END_DOC
+  integer, intent(in)       :: sze, m, b, ldh, N_st
+  complex*16, intent(in)    :: U(sze,*), W(sze,*), u_ref(sze,N_st)
+  complex*8,  intent(in)    :: S(sze,*)
+  complex*16, intent(inout) :: S_d(sze,b), h(ldh,*), sp(ldh,*), G(ldh,*), c_ref(ldh,N_st)
+  logical, intent(in)       :: harmonic
+  integer                   :: i, j, k, nb
+
+  call zgemm('C','N', m, m, sze, (1.d0,0.d0), U, sze, W, sze, (0.d0,0.d0), h, ldh)
+  do j = 1, m, b
+    nb = min(b, m-j+1)
+    !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(i,k)
+    do k = 1, nb
+      do i = 1, sze
+        S_d(i,k) = dcmplx(dble(S(i,j+k-1)), dble(aimag(S(i,j+k-1))))
+      enddo
+    enddo
+    !$OMP END PARALLEL DO
+    call zgemm('C','N', m, nb, sze, (1.d0,0.d0), U, sze, S_d, sze, (0.d0,0.d0), sp(1,j), ldh)
+  enddo
+  if (harmonic) then
+    call zgemm('C','N', m, m, sze, (1.d0,0.d0), W, sze, W, sze, (0.d0,0.d0), G, ldh)
+  endif
+  call zgemm('C','N', m, N_st, sze, (1.d0,0.d0), U, sze, u_ref, sze, (0.d0,0.d0), c_ref, ldh)
+end
+
+
+subroutine dv2_orthonormalize_block(U, ldu, sze, m, nb)
+  implicit none
+  BEGIN_DOC
+  ! cs_dav_2: orthonormalizes the columns m+1:m+nb of U against the columns
+  ! 1:m (orthonormal) and among themselves: two passes of block classical
+  ! Gram-Schmidt, QR of the block, one more pass and QR (a column that was
+  ! almost in the span of U is replaced by a direction orthogonal to it)
+  END_DOC
+  integer, intent(in)       :: ldu, sze, m, nb
+  complex*16, intent(inout) :: U(ldu,*)
+  complex*16, allocatable   :: T(:,:)
+  integer                   :: ipass
+
+  allocate(T(max(1,m),nb))
+  do ipass = 1, 3
+    if (m > 0) then
+      call zgemm('C','N', m, nb, sze, (1.d0,0.d0), U, ldu, U(1,m+1), ldu, (0.d0,0.d0), T, size(T,1))
+      call zgemm('N','N', sze, nb, m, (-1.d0,0.d0), U, ldu, T, size(T,1), (1.d0,0.d0), U(1,m+1), ldu)
+    endif
+    if (ipass >= 2) call ortho_qr_complex(U(1,m+1), ldu, sze, nb)
+  enddo
+  deallocate(T)
+end
+
+
+subroutine dv2_zggev(A, B, lda, n, ev, Y, ldy, fin, info)
+  implicit none
+  BEGIN_DOC
+  ! cs_dav_2: generalized eigenproblem A y = ev B y with zggev, right
+  ! eigenvectors only (A and B are overwritten). fin(k) is false for an
+  ! infinite eigenvalue (|beta| negligible).
+  END_DOC
+  integer, intent(in)       :: lda, n, ldy
+  complex*16, intent(inout) :: A(lda,n), B(lda,n)
+  complex*16, intent(out)   :: ev(n), Y(ldy,n)
+  logical, intent(out)      :: fin(n)
+  integer, intent(out)      :: info
+  complex*16, allocatable   :: alpha(:), beta(:), vl(:,:), work(:)
+  double precision, allocatable :: rwork(:)
+  integer                   :: lwork, k
+
+  allocate(alpha(n), beta(n), vl(1,1), work(1), rwork(8*n))
+  lwork = -1
+  call zggev('N','V', n, A, lda, B, lda, alpha, beta, vl, 1, Y, ldy, work, lwork, rwork, info)
+  lwork = int(work(1))
+  deallocate(work)
+  allocate(work(lwork))
+  call zggev('N','V', n, A, lda, B, lda, alpha, beta, vl, 1, Y, ldy, work, lwork, rwork, info)
+  if (info /= 0) then
+    print *, 'cs_dav_2: zggev info =', info
+  endif
+  do k = 1, n
+    fin(k) = (info == 0) .and. (cdabs(beta(k)) > 1.d-12 * max(1.d0, cdabs(alpha(k))))
+    if (fin(k)) then
+      ev(k) = alpha(k) / beta(k)
+    else
+      ev(k) = (0.d0,0.d0)
+    endif
+  enddo
+  deallocate(alpha, beta, vl, work, rwork)
+end
+
+
+subroutine dv2_ritz_values(m, h, sp, ldh, Y, ldy, lam, s2v, T, ldt)
+  implicit none
+  BEGIN_DOC
+  ! cs_dav_2: normalizes the columns of Y (Hermitian norm; U is orthonormal,
+  ! so the Ritz vectors U y are normalized) and computes their Hermitian
+  ! Rayleigh quotients lam = y^H h y and s2v = y^H sp y
+  END_DOC
+  integer, intent(in)       :: m, ldh, ldy, ldt
+  complex*16, intent(in)    :: h(ldh,*), sp(ldh,*)
+  complex*16, intent(inout) :: Y(ldy,*), T(ldt,*)
+  complex*16, intent(out)   :: lam(m), s2v(m)
+  integer                   :: k
+  double precision          :: nrm
+
+  do k = 1, m
+    nrm = dsqrt(sum(dble(Y(1:m,k))**2 + dimag(Y(1:m,k))**2))
+    if (nrm > 0.d0) Y(1:m,k) = Y(1:m,k) / nrm
+  enddo
+  call zgemm('N','N', m, m, m, (1.d0,0.d0), h, ldh, Y, ldy, (0.d0,0.d0), T, ldt)
+  do k = 1, m
+    lam(k) = sum(dconjg(Y(1:m,k)) * T(1:m,k))
+  enddo
+  call zgemm('N','N', m, m, m, (1.d0,0.d0), sp, ldh, Y, ldy, (0.d0,0.d0), T, ldt)
+  do k = 1, m
+    s2v(k) = sum(dconjg(Y(1:m,k)) * T(1:m,k))
+  enddo
+end
+
+
+subroutine dv2_filters(m, lam, s2v, e_nuc, state_ok, s2_loose, im_bad)
+  implicit none
+  BEGIN_DOC
+  ! cs_dav_2: filters of the state following, as in the former Davidson:
+  ! S2 (cs_sf_s2_tol with state following, 0.6 otherwise, only_expected_s2)
+  ! and Im(E_total) > cs_sf_im_tol (cs_sf_guard)
+  END_DOC
+  integer, intent(in)     :: m
+  complex*16, intent(in)  :: lam(m), s2v(m), e_nuc
+  logical, intent(out)    :: state_ok(m), s2_loose(m), im_bad(m)
+  integer                 :: k
+
+  do k = 1, m
+    if (only_expected_s2) then
+      s2_loose(k) = (dabs(dble(s2v(k))-expected_s2) < 0.6d0) .and. (dabs(dimag(s2v(k))) < 0.1d0)
+      if (state_following) then
+        state_ok(k) = s2_loose(k) .and. (dabs(dble(s2v(k))-expected_s2) < cs_sf_s2_tol)
+      else
+        state_ok(k) = s2_loose(k)
+      endif
+    else
+      s2_loose(k) = .True.
+      state_ok(k) = .True.
+    endif
+    im_bad(k) = cs_sf_guard .and. (dimag(lam(k) + e_nuc) > cs_sf_im_tol)
+  enddo
+end
+
+
+logical function dv2_accept(p, state_ok, s2_loose, im_bad, winok)
+  implicit none
+  BEGIN_DOC
+  ! cs_dav_2: filters of pass p of the state following. 1: S2, Im(E) and
+  ! window; 2: without Im(E); 3: S2 only; 4: S2 widened to 0.6; 5: none
+  END_DOC
+  integer, intent(in) :: p
+  logical, intent(in) :: state_ok, s2_loose, im_bad, winok
+
+  select case (p)
+    case (1)
+      dv2_accept = state_ok .and. (.not. im_bad) .and. winok
+    case (2)
+      dv2_accept = state_ok .and. winok
+    case (3)
+      dv2_accept = state_ok
+    case (4)
+      dv2_accept = s2_loose
+    case default
+      dv2_accept = .True.
+  end select
+end
+
+
+subroutine dv2_why(k, l, lam, state_ok, im_bad, window_on, e_nuc, e_ref_tot, N_st, why, n_s2, n_im, n_win)
+  implicit none
+  BEGIN_DOC
+  ! cs_dav_debug in cs_dav_2: filters that rejected the candidate k of maximum
+  ! overlap for the state l, and the counters of the DV end line
+  END_DOC
+  integer, intent(in)         :: k, l, N_st
+  complex*16, intent(in)      :: lam(*), e_nuc, e_ref_tot(N_st)
+  logical, intent(in)         :: state_ok(*), im_bad(*), window_on
+  character*(16), intent(out) :: why
+  integer, intent(inout)      :: n_s2, n_im, n_win
+
+  why = ''
+  if (.not. state_ok(k)) then
+    why = trim(why)//' S2'
+    n_s2 += 1
+  endif
+  if (im_bad(k)) then
+    why = trim(why)//' Im'
+    n_im += 1
+  endif
+  if (window_on) then
+    if (cdabs(lam(k) + e_nuc - e_ref_tot(l)) > cs_sf_window) then
+      why = trim(why)//' window'
+      n_win += 1
+    endif
+  endif
+end

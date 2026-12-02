@@ -41,7 +41,7 @@ subroutine run_save_natorb_cs
   character*(64)                 :: label
   integer(bit_kind), allocatable :: det(:,:,:)
   complex*16, allocatable        :: coef(:,:)
-  double precision, allocatable  :: dm(:,:), w_im(:), eigval(:), eigvec(:,:)
+  double precision, allocatable  :: dm_r(:,:), w_im(:), eigval(:), eigvec(:,:)
 
   select case (trim(cs_natorb_dm))
     case ('hermitian')
@@ -87,12 +87,12 @@ subroutine run_save_natorb_cs
   enddo
   SOFT_TOUCH N_det psi_det psi_coef
 
-  allocate(dm(mo_num,mo_num), w_im(N_states))
-  call get_one_e_dm_mo_real_cs(coef, mode, dm, w_im)
+  allocate(dm_r(mo_num,mo_num), w_im(N_states))
+  call get_one_e_dm_mo_real_cs(coef, mode, dm_r, w_im)
 
   tr = 0.d0
   do i=1,mo_num
-    tr += dm(i,i)
+    tr += dm_r(i,i)
   enddo
   write(*,'(A,A,A,ES16.8,A,I10)') ' Natural orbitals from the saved CS wave function (', trim(cs_natorb_dm), &
                                   '): theta = ', theta_read, '   N_det = ', n
@@ -104,7 +104,7 @@ subroutine run_save_natorb_cs
   ! True eigenvalues (the SVD below only gives their absolute values): they
   ! are the occupation numbers, negative only for a non-positive density
   allocate(eigval(mo_num), eigvec(mo_num,mo_num))
-  call lapack_diag(eigval, eigvec, dm, mo_num, mo_num)
+  call lapack_diag(eigval, eigvec, dm_r, mo_num, mo_num)
   n_neg = 0
   do i=1,mo_num
     if (eigval(i) < cs_natorb_min_occ) n_neg += 1
@@ -115,7 +115,7 @@ subroutine run_save_natorb_cs
   endif
   deallocate(eigval, eigvec)
 
-  call mo_as_svd_vectors_of_mo_matrix_eig(dm, size(dm,1), mo_num, mo_num, mo_occ, label)
+  call mo_as_svd_vectors_of_mo_matrix_eig(dm_r, size(dm_r,1), mo_num, mo_num, mo_occ, label)
   soft_touch mo_occ
 
   call nullify_small_elements(ao_num,mo_num,mo_coef,size(mo_coef,1),1.d-10)
@@ -123,6 +123,6 @@ subroutine run_save_natorb_cs
   call save_mos
   call save_ref_determinant
 
-  deallocate(det, coef, dm, w_im)
+  deallocate(det, coef, dm_r, w_im)
 
 end

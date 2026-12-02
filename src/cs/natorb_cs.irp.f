@@ -7,7 +7,7 @@
 ! D(a,a) - D(b,b) (c_product) and the density of Re(Psi) (real_part) are kept
 ! for comparison.
 
-subroutine get_one_e_dm_mo_real_cs(psi_coef_cs, mode, dm, w_im)
+subroutine get_one_e_dm_mo_real_cs(psi_coef_cs, mode, dm_r, w_im)
   use bitmasks
   implicit none
   BEGIN_DOC
@@ -21,7 +21,7 @@ subroutine get_one_e_dm_mo_real_cs(psi_coef_cs, mode, dm, w_im)
   END_DOC
   complex*16, intent(in)         :: psi_coef_cs(N_det,N_states)
   integer, intent(in)            :: mode
-  double precision, intent(out)  :: dm(mo_num,mo_num)
+  double precision, intent(out)  :: dm_r(mo_num,mo_num)
   double precision, intent(out)  :: w_im(N_states)
 
   integer                        :: j,l,m,k_a,k_b
@@ -144,7 +144,7 @@ subroutine get_one_e_dm_mo_real_cs(psi_coef_cs, mode, dm, w_im)
   !$OMP END PARALLEL
 
   ! normalization of each state, then average over the states
-  dm = 0.d0
+  dm_r = 0.d0
   do m=1,N_states
     select case (mode)
       case (1)
@@ -155,7 +155,7 @@ subroutine get_one_e_dm_mo_real_cs(psi_coef_cs, mode, dm, w_im)
         nrm = sum(dble(psi_coef_cs(1:N_det,m))**2)
     end select
     w_im(m) = sum(dimag(psi_coef_cs(1:N_det,m))**2) / sum(cdabs(psi_coef_cs(1:N_det,m))**2)
-    dm(:,:) = dm(:,:) + dm_st(:,:,m) * (state_average_weight(m) / nrm)
+    dm_r(:,:) = dm_r(:,:) + dm_st(:,:,m) * (state_average_weight(m) / nrm)
   enddo
   deallocate(vals, vals_t, dm_st)
 

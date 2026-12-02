@@ -7,10 +7,11 @@ program save_natorb_cs
 !
 ! The real density matrix is chosen by cs_natorb_dm (hermitian by default:
 ! average of the densities of Re(Psi) and Im(Psi), see natorb_cs.irp.f). The
-! orbitals get the label cs_natorb_label. As in save_natorb, the real wave
-! function is reset to the reference determinant and the |MO| integrals are
-! marked to be recomputed; the saved complex wave function, expressed on the
-! previous orbitals, is rejected afterwards since its mo_label differs.
+! orbitals get the label cs_natorb_label (Natural by default; qp_edit only
+! accepts a fixed list of labels). As in save_natorb, the real wave function
+! is reset to the reference determinant and the |MO| integrals are marked to
+! be recomputed; the saved complex wave function, expressed on the previous
+! orbitals, is marked obsolete so that cs_wf_stored rejects it afterwards.
   END_DOC
   PROVIDE nucl_coord
   ! The real wave function of determinants/ is not used: with read_wf false,
@@ -38,7 +39,7 @@ subroutine run_save_natorb_cs
   integer                        :: n, i, m, mode, n_neg
   double precision               :: theta_read, tr
   logical                        :: ok
-  character*(64)                 :: label
+  character*(64)                 :: label, label_obs
   integer(bit_kind), allocatable :: det(:,:,:)
   complex*16, allocatable        :: coef(:,:)
   double precision, allocatable  :: dm_r(:,:), w_im(:), eigval(:), eigvec(:,:)
@@ -57,10 +58,13 @@ subroutine run_save_natorb_cs
   end select
 
   label = cs_natorb_label
-  if (trim(label) == trim(mo_label)) then
-    print *, 'save_natorb_cs: cs_natorb_label (', trim(label), ') must differ from the label of the current MOs'
-    stop 1
-  endif
+  select case (trim(label))
+    case ('Guess','Orthonormalized','Canonical','Natural','Localized','MCSCF','None')
+    case default
+      print *, 'save_natorb_cs: cs_natorb_label must be one of Guess, Orthonormalized, ', &
+               'Canonical, Natural, Localized, MCSCF, None (MO labels accepted by qp_edit)'
+      stop 1
+  end select
 
   call cs_wf_stored(n, theta_read, ok)
   if (.not. ok) then
@@ -122,6 +126,11 @@ subroutine run_save_natorb_cs
   call orthonormalize_mos
   call save_mos
   call save_ref_determinant
+  ! The saved complex wave function is expressed on the previous MOs, which
+  ! may have the same label: mark it obsolete so that cs_wf_stored rejects it
+  label_obs = 'Obsolete'
+  call ezfio_set_cs_psi_cs_wf_mo_label(label_obs)
+  print *, 'Saved CS wave function marked obsolete (expressed on the previous MOs)'
 
   deallocate(det, coef, dm_r, w_im)
 

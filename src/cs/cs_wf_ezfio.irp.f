@@ -81,6 +81,10 @@ subroutine cs_wf_stored(n, theta_read, ok)
     return
   endif
   call ezfio_get_cs_psi_cs_wf_mo_label(label)
+  if (label == 'Obsolete') then
+    print *, 'Saved CS wave function obsolete: the MOs were changed by save_natorb_cs'
+    return
+  endif
   if (label /= mo_label) then
     print *, 'Saved CS wave function on other MOs: mo_label ', trim(label), ' instead of ', trim(mo_label)
     return

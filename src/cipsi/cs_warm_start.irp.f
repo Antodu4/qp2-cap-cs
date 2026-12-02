@@ -181,15 +181,16 @@ subroutine cs_remap_guess(n_old, det_old, coef_old, u)
   integer, external              :: get_index_in_psi_det_sorted_bit
   integer(bit_kind), allocatable :: det_srt(:,:,:)
   double precision, allocatable  :: pos(:,:), pos_srt(:,:)
+  integer, allocatable           :: iorder(:)
   double precision               :: norm
   integer                        :: i, k, s
 
   ! pos_srt(k,1): index in psi_det of the k-th determinant of psi_det_sorted_bit
-  allocate(det_srt(N_int,2,N_det), pos(N_det,1), pos_srt(N_det,1))
+  allocate(det_srt(N_int,2,N_det), pos(N_det,1), pos_srt(N_det,1), iorder(N_det))
   do i = 1, N_det
     pos(i,1) = dble(i)
   enddo
-  call sort_dets_by_det_search_key(N_det, psi_det, pos, N_det, det_srt, pos_srt, 1)
+  call sort_dets_by_det_search_key(N_det, psi_det, pos, N_det, det_srt, pos_srt, iorder, 1)
   PROVIDE psi_det_sorted_bit
 
   u = (0.d0,0.d0)
@@ -207,6 +208,6 @@ subroutine cs_remap_guess(n_old, det_old, coef_old, u)
     enddo
     u(:,s) = u(:,s) / dsqrt(norm)
   enddo
-  deallocate(det_srt, pos, pos_srt)
+  deallocate(det_srt, pos, pos_srt, iorder)
 
 end

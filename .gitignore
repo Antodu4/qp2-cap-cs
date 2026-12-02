@@ -12,3 +12,6 @@ src/*/.gitignore
 ezfio_interface.irp.f
 share
 *.swp
+
+# module Fortran produit par la compilation de cipsi_utils/selection_types.f90
+/selection_types.mod

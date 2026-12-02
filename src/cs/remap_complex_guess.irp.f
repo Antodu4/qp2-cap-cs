@@ -1,6 +1,8 @@
+! In the cs module, so that diagonalize_h_cs can map a saved complex wave
+! function (cs_wf_ezfio.irp.f); cipsi, which depends on cs, still calls it.
 ! Kept in its own file: the programs that only use the CAP (cap_fci) call it
 ! through run_stochastic_cap_cipsi, and the linker must not pull with it the
-! object file of the CS-CIPSI per theta, which brings the whole CS code.
+! rest of the CS code.
 
 subroutine cs_remap_guess(n_old, det_old, coef_old, u)
   use bitmasks

@@ -25,6 +25,11 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
 ! wave function (already rotated), and the discarded determinants can be
 ! selected again at the new theta. cs_warm_start_debug prints diagnostics
 ! (lines starting with WS).
+!
+! SAVE / RESTART: with cs_save_wf, the complex wave function of each converged
+! theta is saved in the cs group of the EZFIO (the last one is kept). With
+! cs_restart_wf, the first theta starts from it as a warm start, to resume an
+! interrupted scan (theta_cs set to the theta following the saved one).
   END_DOC
 
   integer                        :: i,j,k,l
@@ -62,6 +67,10 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
 
   ! warm start: truncated wave function of the previous theta
   logical                        :: warm
+  ! restart: wave function saved by cs_save_wf (first theta only)
+  logical                        :: restart
+  integer                        :: n_rs
+  double precision               :: theta_rs
   integer                        :: n_keep, n_drop, n_resel
   logical, allocatable           :: keep(:)
   integer(bit_kind), allocatable :: det_keep(:,:,:), det_drop(:,:,:)
@@ -177,7 +186,23 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
     write(*,'(A)') '################################################################################'
 
     call wall_time(t_theta)
-    warm = (cs_warm_start_det .or. cs_warm_start_cfg) .and. (k_theta > 1)
+    ! RESTART (first theta only): the saved wave function plays the role of
+    ! the converged wave function of the previous theta
+    restart = .False.
+    if (cs_restart_wf .and. (k_theta == 1)) then
+      call cs_wf_stored(n_rs, theta_rs, restart)
+      if (restart) then
+        if (allocated(tmp_cs)) deallocate(tmp_cs,tmp_det)
+        allocate(tmp_cs(n_rs,N_states), tmp_det(N_int,2,n_rs))
+        call cs_wf_read(n_rs, tmp_det, tmp_cs)
+        write(*,'(A,ES16.8,A,I10,A,ES16.8)') ' Restart from the saved CS wave function: theta = ', &
+              theta_rs, '   N_det = ', n_rs, '   -> theta = ', theta_cs
+      else
+        print *, 'cs_restart_wf: no usable saved CS wave function, the first theta starts cold'
+      endif
+    endif
+
+    warm = ((cs_warm_start_det .or. cs_warm_start_cfg) .and. (k_theta > 1)) .or. restart
 
     if (warm) then
       ! -----------------------------------------------------------------------
@@ -502,6 +527,12 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
     endif
 
     write(*,'(A,ES16.8,A,I10)') ' Converged theta = ', theta_cs, '   N_det = ', N_det
+
+    ! psi_cs_coef is the solution of the last complex Davidson on psi_det;
+    ! not saved after a stop request, the theta may not be converged
+    if (cs_save_wf .and. (.not. qp_stop())) then
+      call save_cs_wavefunction
+    endif
 
     if (pt2_diag) then
       if (final_pt2) then

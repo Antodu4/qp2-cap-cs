@@ -96,9 +96,10 @@ subroutine run_stochastic_cs_cipsi(Ev,PT2)
     call save_wavefunction
 
     if (do_cs) then
-      do i = 1, N_det
-        psi_cs_coef(i,:) = tmp_cs(i,:)
-      enddo
+      ! psi_det is now sorted, truncated and possibly completed by
+      ! make_s2_eigenfunction, while tmp_cs follows the previous order of
+      ! tmp_det: map the coefficients by determinant (0 for the new ones)
+      call cs_remap_guess(size(tmp_cs,1), tmp_det, tmp_cs, psi_cs_coef)
       touch psi_cs_coef
 
       call cs(l_energy_scan, .false.)

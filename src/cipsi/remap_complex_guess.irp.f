@@ -1,7 +1,6 @@
 ! Kept in its own file: the programs that only use the CAP (cap_fci) call it
 ! through run_stochastic_cap_cipsi, and the linker must not pull with it the
-! object file of the CS-CIPSI per theta (which brings the CS Davidson, whose
-! davidson_diag_hjj_sjj_complex has the same name as the CAP one).
+! object file of the CS-CIPSI per theta, which brings the whole CS code.
 
 subroutine cs_remap_guess(n_old, det_old, coef_old, u)
   use bitmasks

@@ -1,6 +1,6 @@
 ! Complex Davidson of the CS-CIPSI, version 2 (option cs_dav_2).
 !
-! Same interface and same outputs as davidson_diag_hjj_sjj_complex
+! Same interface and same outputs as davidson_diag_hjj_sjj_complex_cs
 ! (diagonalization_hs2_complex_cs.irp.f): N_st_diag Ritz vectors normalized
 ! with the Hermitian product in u_in, their energies (electronic, as before)
 ! and S2. The algorithm is the same (block Davidson with the diagonal

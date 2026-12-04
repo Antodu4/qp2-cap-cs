@@ -16,6 +16,13 @@ subroutine run_stochastic_cap_cipsi_per_eta(Ev,PT2)
 !
 ! Cold start: every eta restarts from the same bootstrap determinant set
 ! (see the RESET block below), so each eta is an independent CIPSI.
+!
+! SAVE / RESTART: with cap_save_wf, the complex wave function of each
+! converged eta is saved in the cap group of the EZFIO (the last one is kept).
+! With cap_restart_wf, the first eta starts from it instead of the bootstrap
+! set, truncated by configurations to 1-cap_restart_tol of its weight
+! (cs_truncate_wf), its complex coefficients being the Davidson guess, to
+! resume an interrupted scan (eta_cap set to the eta following the saved one).
   END_DOC
 
   integer                        :: i,j,k,l
@@ -39,6 +46,13 @@ subroutine run_stochastic_cap_cipsi_per_eta(Ev,PT2)
   complex*16, allocatable        :: psi_cap(:,:), energy(:), corr(:)
   complex*16, allocatable        :: tmp_cap(:,:)
   integer(bit_kind), allocatable :: tmp_det(:,:,:)
+
+  ! restart: wave function saved by cap_save_wf (first eta only), truncated
+  logical                        :: restart
+  integer                        :: n_rs, n_keep
+  double precision               :: eta_rs
+  integer(bit_kind), allocatable :: det_keep(:,:,:)
+  complex*16, allocatable        :: cap_keep(:,:)
 
   ! bootstrap (starting) determinant set, restored before each eta
   integer                        :: n_det_boot
@@ -142,23 +156,57 @@ subroutine run_stochastic_cap_cipsi_per_eta(Ev,PT2)
                                      ' -- eta = ', eta_cap
     write(*,'(A)') '################################################################################'
 
-    ! -------------------------------------------------------------------------
-    ! RESET to the bootstrap determinant set => a complete CIPSI for each eta
-    ! (cold start).
-    ! -------------------------------------------------------------------------
-    N_det = n_det_boot
-    psi_det (:,:,1:n_det_boot)         = det_boot(:,:,1:n_det_boot)
-    psi_coef(1:n_det_boot,1:N_states)  = coef_boot(1:n_det_boot,1:N_states)
-    SOFT_TOUCH N_det psi_det psi_coef
+    ! RESTART (first eta only): the saved wave function, truncated
+    restart = .False.
+    if (cap_restart_wf .and. (k_eta == 1)) then
+      call cap_wf_stored(n_rs, eta_rs, restart)
+      if (restart) then
+        if (allocated(tmp_cap)) deallocate(tmp_cap,tmp_det)
+        allocate(tmp_cap(n_rs,N_states), tmp_det(N_int,2,n_rs))
+        call cap_wf_read(n_rs, tmp_det, tmp_cap)
+        allocate(det_keep(N_int,2,n_rs), cap_keep(n_rs,N_states))
+        call cs_truncate_wf(n_rs, tmp_det, tmp_cap, cap_restart_tol, n_keep, det_keep, cap_keep)
+        write(*,'(A,ES16.8,A,I10,A,ES16.8)') ' Restart from the saved CAP wave function: eta = ', &
+              eta_rs, '   N_det = ', n_rs, '   -> eta = ', eta_cap
+        write(*,'(A,I10,A,I10,A,ES10.2,A)') ' Restart: ', n_keep, ' /', n_rs, &
+              ' determinants kept (discarded weight < ', cap_restart_tol, ')'
+      else
+        print *, 'cap_restart_wf: no usable saved CAP wave function, the first eta starts cold'
+      endif
+    endif
+
+    if (restart) then
+      ! The truncated space is spin-complete; the real part of the coefficients
+      ! only sets up the real quantities (make_s2_eigenfunction, diagonalize_CI)
+      N_det = n_keep
+      psi_det (:,:,1:n_keep)        = det_keep(:,:,1:n_keep)
+      psi_coef(1:n_keep,1:N_states) = dble(cap_keep(1:n_keep,1:N_states))
+      SOFT_TOUCH N_det psi_det psi_coef
+    else
+      ! -----------------------------------------------------------------------
+      ! RESET to the bootstrap determinant set => a complete CIPSI for each eta
+      ! (cold start).
+      ! -----------------------------------------------------------------------
+      N_det = n_det_boot
+      psi_det (:,:,1:n_det_boot)         = det_boot(:,:,1:n_det_boot)
+      psi_coef(1:n_det_boot,1:N_states)  = coef_boot(1:n_det_boot,1:N_states)
+      SOFT_TOUCH N_det psi_det psi_coef
+    endif
     if (s2_eig) then
       call make_s2_eigenfunction
     endif
     call diagonalize_CI
 
-    ! Initial CAP wavefunction at this eta (guess from the real coefficients)
+    ! Initial CAP wavefunction at this eta: the saved complex coefficients
+    ! (restart) or the real coefficients (default)
     if (allocated(psi_cap)) deallocate(psi_cap,energy,corr)
     allocate(psi_cap(N_det,N_states), energy(N_states), corr(N_states))
-    psi_cap = dcmplx(psi_coef,0d0)
+    if (restart) then
+      call remap_complex_guess(n_keep, det_keep, cap_keep, psi_cap)
+      deallocate(det_keep, cap_keep)
+    else
+      psi_cap = dcmplx(psi_coef,0d0)
+    endif
     call diagonalize_ci_cap(psi_cap,energy,corr)   ! sets psi_cap_coef, psi_energy_cap
 
     if (allocated(tmp_cap)) deallocate(tmp_cap,tmp_det)
@@ -422,6 +470,12 @@ subroutine run_stochastic_cap_cipsi_per_eta(Ev,PT2)
 !    enddo
 
     write(*,'(A,ES16.8,A,I10)') ' Converged eta = ', eta_cap, '   N_det = ', N_det
+
+    ! psi_cap_coef is the solution of the last complex Davidson on psi_det;
+    ! not saved after a stop request, the eta may not be converged
+    if (cap_save_wf .and. (.not. qp_stop())) then
+      call save_cap_wavefunction
+    endif
 
     if (qp_stop()) exit
   enddo

@@ -70,6 +70,9 @@ subroutine run_stochastic_cap_cipsi(Ev,PT2)
     enddo
     touch psi_cap_coef
     call cap_scan(l_energy_scan, .false.)
+    if (cap_save_wf) then
+      call save_cap_wavefunction     ! base eta (restored by cap_scan)
+    endif
     allocate(tmp_cap(N_det,N_states), tmp_det(N_int,2,N_det))
     tmp_cap = psi_cap_coef
     tmp_det = psi_det
@@ -102,6 +105,9 @@ subroutine run_stochastic_cap_cipsi(Ev,PT2)
       touch psi_cap_coef
 
       call cap_scan(l_energy_scan, .false.)
+      if (cap_save_wf) then
+        call save_cap_wavefunction     ! base eta (restored by cap_scan)
+      endif
 
       deallocate(tmp_cap,tmp_det)
       allocate(tmp_cap(N_det,N_states), tmp_det(N_int,2,N_det))
@@ -263,6 +269,9 @@ subroutine run_stochastic_cap_cipsi(Ev,PT2)
 
       touch psi_cap_coef
       call cap_scan(l_energy_scan, .false.)
+      if (cap_save_wf) then
+        call save_cap_wavefunction     ! base eta (restored by cap_scan)
+      endif
 
       deallocate(tmp_cap,tmp_det)
       allocate(tmp_cap(N_det,N_states), tmp_det(N_int,2,N_det))

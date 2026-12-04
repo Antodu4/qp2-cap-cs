@@ -68,7 +68,12 @@ subroutine davidson_diag_hs2_complex_cs(dets_in,u_in,s2_out,dim_in,energies,sze,
   !$OMP END DO
   !$OMP END PARALLEL
 
-  call davidson_diag_hjj_sjj_complex_cs(dets_in,u_in,H_jj,S2_out,energies,dim_in,sze,N_st,N_st_diag,Nint,converged,u_ref)
+  if (cs_dav_2) then
+    ! Version 2 of the complex Davidson (davidson_cs2.irp.f)
+    call davidson_cs2_hjj(dets_in,u_in,H_jj,S2_out,energies,dim_in,sze,N_st,N_st_diag,Nint,converged,u_ref)
+  else
+    call davidson_diag_hjj_sjj_complex_cs(dets_in,u_in,H_jj,S2_out,energies,dim_in,sze,N_st,N_st_diag,Nint,converged,u_ref)
+  endif
   deallocate (H_jj)
 end
 

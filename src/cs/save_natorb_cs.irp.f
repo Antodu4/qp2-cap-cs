@@ -1,0 +1,79 @@
+program save_natorb_cs
+  implicit none
+  BEGIN_DOC
+! Saves in the |EZFIO| real natural orbitals built from the complex wave
+! function saved by cs_save_wf (cs group), instead of the real wave function
+! used by save_natorb.
+!
+! The real density matrix is chosen by cs_natorb_dm (hermitian by default:
+! average of the densities of Re(Psi) and Im(Psi), see
+! src/cap/natorb_complex.irp.f). The orbitals get the label cs_natorb_label
+! (Natural by default; qp_edit only accepts a fixed list of labels). As in
+! save_natorb, the real wave function is reset to the reference determinant and
+! the |MO| integrals are marked to be recomputed; the saved complex wave
+! function, expressed on the previous orbitals, is marked obsolete (mo_label
+! Obsolete) so that cs_wf_stored rejects it afterwards.
+  END_DOC
+  PROVIDE nucl_coord
+  ! The real wave function of determinants/ is not used: with read_wf false,
+  ! psi_det and psi_coef start from Hartree-Fock (size 1) and are replaced by
+  ! the saved complex wave function, whatever the N_det of determinants/
+  read_wf = .False.
+  touch read_wf
+  call run_save_natorb_cs
+  call ezfio_set_mo_two_e_ints_io_mo_two_e_integrals('None')
+  call ezfio_set_mo_one_e_ints_io_mo_one_e_integrals('None')
+  call ezfio_set_mo_one_e_ints_io_mo_integrals_kinetic('None')
+  call ezfio_set_mo_one_e_ints_io_mo_integrals_n_e('None')
+  call ezfio_set_mo_one_e_ints_io_mo_integrals_pseudo('None')
+end
+
+
+subroutine run_save_natorb_cs
+  use bitmasks
+  implicit none
+  BEGIN_DOC
+! Reads the saved complex wave function, installs its determinants as psi_det,
+! builds the real density matrix (cs_natorb_dm), diagonalizes it and saves the
+! natural orbitals, then the reference determinant, and marks the saved complex
+! wave function obsolete.
+  END_DOC
+  integer                        :: n, mode
+  double precision               :: theta_read
+  logical                        :: ok
+  character*(64)                 :: label, label_obs
+  integer(bit_kind), allocatable :: det(:,:,:)
+  complex*16, allocatable        :: coef(:,:), vals(:,:), vals_t(:,:)
+  double precision, allocatable  :: dm_r(:,:), w_im(:)
+
+  call natorb_complex_mode(cs_natorb_dm, 'save_natorb_cs', mode)
+  label = cs_natorb_label
+  call natorb_complex_check_label(label, 'save_natorb_cs')
+
+  call cs_wf_stored(n, theta_read, ok)
+  if (.not. ok) then
+    print *, 'save_natorb_cs: no usable saved complex wave function (cs_save_wf)'
+    stop 1
+  endif
+  allocate(det(N_int,2,n), coef(n,N_states))
+  call cs_wf_read(n, det, coef)
+  call natorb_complex_set_wf(n, det, coef)
+
+  allocate(vals(N_det,N_states), vals_t(N_det,N_states))
+  call get_psi_bilinear_matrix_values_cs(coef, vals)
+  call get_psi_bilinear_matrix_transp_values_cs(coef, vals_t)
+  allocate(dm_r(mo_num,mo_num), w_im(N_states))
+  call get_one_e_dm_mo_real_complex(coef, vals, vals_t, mode, dm_r, w_im)
+  deallocate(vals, vals_t)
+
+  call natorb_complex_save(dm_r, w_im, cs_natorb_dm, label, cs_natorb_min_occ, 'theta', theta_read, n)
+
+  ! The saved complex wave function is expressed on the previous MOs, which
+  ! may have the same label: mark it obsolete so that cs_wf_stored rejects it
+  label_obs = 'Obsolete'
+  call ezfio_set_cs_psi_cs_wf_mo_label(label_obs)
+  print *, 'Saved CS wave function marked obsolete (expressed on the previous MOs)'
+
+  deallocate(det, coef, dm_r, w_im)
+
+end

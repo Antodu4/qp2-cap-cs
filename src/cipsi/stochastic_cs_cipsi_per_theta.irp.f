@@ -205,7 +205,7 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
     if (allocated(psi_cs)) deallocate(psi_cs,energy,corr)
     allocate(psi_cs(N_det,N_states), energy(N_states), corr(N_states))
     if (warm) then
-      call cs_remap_guess(n_keep, det_keep, cs_keep, psi_cs)
+      call remap_complex_guess(n_keep, det_keep, cs_keep, psi_cs)
     else
       psi_cs = dcmplx(psi_coef,0d0)
     endif

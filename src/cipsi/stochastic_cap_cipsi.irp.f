@@ -97,9 +97,8 @@ subroutine run_stochastic_cap_cipsi(Ev,PT2)
       ! psi_det is now sorted, truncated and possibly completed by
       ! make_s2_eigenfunction, while tmp_cap follows the previous order of
       ! tmp_det: map the coefficients by determinant (0 for the new ones).
-      ! cs_remap_guess (cs_warm_start.irp.f) only maps complex coefficients,
-      ! nothing CS-specific.
-      call cs_remap_guess(size(tmp_cap,1), tmp_det, tmp_cap, psi_cap_coef)
+      ! remap_complex_guess only maps complex coefficients, nothing CS-specific.
+      call remap_complex_guess(size(tmp_cap,1), tmp_det, tmp_cap, psi_cap_coef)
       touch psi_cap_coef
 
       call cap_scan(l_energy_scan, .false.)

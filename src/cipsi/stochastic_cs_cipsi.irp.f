@@ -73,6 +73,9 @@ subroutine run_stochastic_cs_cipsi(Ev,PT2)
     enddo
     touch psi_cs_coef
     call cs(l_energy_scan, .false.)
+    if (cs_save_wf) then
+      call save_cs_wavefunction     ! base theta (restored by cs)
+    endif
     allocate(tmp_cs(N_det,N_states), tmp_det(N_int,2,N_det))
     tmp_cs = psi_cs_coef
     tmp_det = psi_det
@@ -104,6 +107,9 @@ subroutine run_stochastic_cs_cipsi(Ev,PT2)
       touch psi_cs_coef
 
       call cs(l_energy_scan, .false.)
+      if (cs_save_wf) then
+        call save_cs_wavefunction     ! base theta (restored by cs)
+      endif
 
       deallocate(tmp_cs,tmp_det)
       allocate(tmp_cs(N_det,N_states), tmp_det(N_int,2,N_det))
@@ -264,6 +270,9 @@ subroutine run_stochastic_cs_cipsi(Ev,PT2)
 
       touch psi_cs_coef
       call cs(l_energy_scan, .false.)
+      if (cs_save_wf) then
+        call save_cs_wavefunction     ! base theta (restored by cs)
+      endif
 
       deallocate(tmp_cs,tmp_det)
       allocate(tmp_cs(N_det,N_states), tmp_det(N_int,2,N_det))

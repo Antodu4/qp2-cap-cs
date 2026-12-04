@@ -55,7 +55,7 @@ subroutine diagonalize_ci_cs(u_in, energy, corr)
 
    if (diag_algorithm == "Davidson") then
 
-     ! Reference vectors of the state following (used with cs_sf_theta_ref).
+     ! Reference vectors of the state following (used with cs_sf_fix_ref).
      ! They are the input vectors of this routine: the eigenvectors converged
      ! at the previous theta in a scan of theta, or at the previous CIPSI
      ! iteration in the per-theta CS-CIPSI. The copy is taken once, before the
@@ -63,7 +63,7 @@ subroutine diagonalize_ci_cs(u_in, energy, corr)
      ! retries below. The retries restart from the unconverged output of the
      ! previous call, which may already be contaminated; comparing the Ritz
      ! vectors to u_ref instead keeps the state following anchored on a vector
-     ! known to describe the root. Without cs_sf_theta_ref, u_ref is passed but
+     ! known to describe the root. Without cs_sf_fix_ref, u_ref is passed but
      ! not used.
      allocate(u_ref(N_det,N_states))
      u_ref(1:N_det,1:N_states) = u_in(1:N_det,1:N_states)

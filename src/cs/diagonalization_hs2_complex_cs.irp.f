@@ -27,7 +27,7 @@ subroutine davidson_diag_hs2_complex_cs(dets_in,u_in,s2_out,dim_in,energies,sze,
   ! converged : (output) .true. if the Davidson procedure converged
   !
   ! u_ref     : reference vectors of the state following, used instead of the
-  !             vectors of the last restart when cs_sf_theta_ref is true (see
+  !             vectors of the last restart when cs_sf_fix_ref is true (see
   !             davidson_diag_hjj_sjj_complex_cs). Not modified.
   !
   ! Initial guess vectors are not necessarily orthonormal
@@ -97,16 +97,16 @@ subroutine davidson_diag_hjj_sjj_complex_cs(dets_in,u_in,H_jj,s2_out,energies,di
   !
   ! N_st_diag_in : Number of states in which H is diagonalized. Assumed > sze
   !
-  ! u_ref : reference vectors of the state following when cs_sf_theta_ref is
+  ! u_ref : reference vectors of the state following when cs_sf_fix_ref is
   !   true. At each iteration, the root kept for state l is the Ritz vector
   !   with the largest Hermitian overlap with a reference vector:
-  !   - cs_sf_theta_ref = .False. : the reference is u_in, which is overwritten
+  !   - cs_sf_fix_ref = .False. : the reference is u_in, which is overwritten
   !     at each restart by the Ritz vectors kept at the end of the cycle. The
   !     reference therefore follows the previous choice, and a transient
   !     contamination (for instance by the random vectors added at a retry,
   !     which break the spin symmetry) becomes the new reference: the root can
   !     drift, cycle after cycle, to a spurious eigenvector with Im(E) > 0.
-  !   - cs_sf_theta_ref = .True. : the reference is u_ref, provided by
+  !   - cs_sf_fix_ref = .True. : the reference is u_ref, provided by
   !     diagonalize_ci_cs and identical for all its calls and retries (the
   !     vectors converged at the previous theta, or at the previous CIPSI
   !     iteration). A contaminated Ritz vector overlaps it poorly, so the state
@@ -567,8 +567,8 @@ subroutine davidson_diag_hjj_sjj_complex_cs(dets_in,u_in,H_jj,s2_out,energies,di
 
           ! Overlap using the Hermitian product for state following.
           ! Reference: u_ref (fixed for the whole diagonalization) with
-          ! cs_sf_theta_ref, u_in (vectors kept at the last restart) otherwise.
-          if (cs_sf_theta_ref) then
+          ! cs_sf_fix_ref, u_in (vectors kept at the last restart) otherwise.
+          if (cs_sf_fix_ref) then
             do l = 1, N_st
               do k = 1, N_st_diag
                 do i = 1, sze

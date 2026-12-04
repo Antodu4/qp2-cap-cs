@@ -32,6 +32,7 @@ subroutine run_stochastic_cap_cipsi_per_eta(Ev,PT2)
   type(pt2_type)                 :: pt2_data, pt2_data_err
   logical, external              :: qp_stop
   double precision, external     :: pt2_stop_value
+  logical, external              :: cap_cipsi_continue
 
   double precision               :: rss
   double precision, external     :: memory_of_double
@@ -229,8 +230,7 @@ subroutine run_stochastic_cap_cipsi_per_eta(Ev,PT2)
     ! -------------------------------------------------------------------------
     do while (                                                         &
           (N_det < N_det_max) .and.                                    &
-          (pt2_stop_value(pt2_data) > pt2_max) .and.                   &
-          (maxval(abs(pt2_data % variance(1:N_states))) > variance_max) .and. &
+          cap_cipsi_continue(pt2_data) .and.                   &
           (correlation_energy_ratio <= correlation_energy_ratio_max)   &
           )
       write(*,'(A)')  '--------------------------------------------------------------------------------'
@@ -372,8 +372,7 @@ subroutine run_stochastic_cap_cipsi_per_eta(Ev,PT2)
     ! -------------------------------------------------------------------------
     final_pt2 = (.not.qp_stop()) .and.                                  &
         (N_det > N_det_max) .and.                                       &
-        (pt2_stop_value(pt2_data) > pt2_max) .and.                      &
-        (maxval(abs(pt2_data % variance(1:N_states))) > variance_max) .and. &
+        cap_cipsi_continue(pt2_data) .and.                      &
         (correlation_energy_ratio <= correlation_energy_ratio_max)
     if (final_pt2) then
       call pt2_dealloc(pt2_data)

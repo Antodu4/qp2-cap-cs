@@ -224,6 +224,8 @@ subroutine fill_buffer_cap_$DOUBLE(i_generator, sp, h1, h2, bannedOrb, banned, f
         pt2_data % pt2(istate)       = pt2_data % pt2(istate)      + dble(e_pert(istate))
         pt2_data % pt2_im(istate)    = pt2_data % pt2_im(istate)   + dimag(e_pert(istate))
         pt2_data % pt2_norm(istate)  = pt2_data % pt2_norm(istate) + dabs(dimag(e_pert(istate)))
+        ! S = sum |e_alpha|, compared with cap_abs_sum_max in the stopping test (cap_stop_abs_sum)
+        pt2_data % pt2_abs(istate)   = pt2_data % pt2_abs(istate)  + cdabs(e_pert(istate))
 
 !!!DEBUG
 !        delta_E = E0(istate) - Hii + E_shift

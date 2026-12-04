@@ -48,6 +48,7 @@ subroutine print_summary_cap(e_,pt2_data,pt2_data_err,n_det_,n_configuration_,n_
     print *,  'PT2 Re          = ', pt2_data % pt2(k), ' +/- ', pt2_data_err % pt2(k)
     print *,  'PT2 Im          = ', pt2_data % pt2_im(k), ' +/- ', pt2_data_err % pt2_im(k)
     print *,  'E+PT2 '//pt2_string//' = ', dble(psi_energy_cap(k))+nuclear_repulsion+pt2_data % pt2(k),dimag(psi_energy_cap(k))+pt2_data % pt2_im(k), ' +/- ', dcmplx(pt2_data_err % pt2(k), pt2_data_err % pt2_im(k))
+    print *,  'S = sum |e|     = ', pt2_data % pt2_abs(k), ' +/- ', pt2_data_err % pt2_abs(k)
     print *,  ''
   enddo
 

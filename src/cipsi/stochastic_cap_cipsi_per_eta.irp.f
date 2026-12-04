@@ -14,15 +14,21 @@ subroutine run_stochastic_cap_cipsi_per_eta(Ev,PT2)
 ! This is the mirror image of run_stochastic_cap_cipsi, where a single
 ! determinant space (optimized at the base eta) is reused for every eta.
 !
-! Cold start: every eta restarts from the same bootstrap determinant set
-! (see the RESET block below), so each eta is an independent CIPSI.
+! Cold start (default): every eta restarts from the same bootstrap determinant
+! set (see the RESET block below), so each eta is an independent CIPSI.
+!
+! WARM START (cap_warm_start): every eta after the first starts instead from
+! the converged complex wave function of the previous eta, truncated to
+! 1-cap_warm_start_tol of its weight (lightest configurations discarded first,
+! see cs_truncate_wf). The truncated complex coefficients are the Davidson
+! guess, and the CIPSI then grows the space at the new eta with the usual
+! stopping test. CAP counterpart of cs_warm_start.
 !
 ! SAVE / RESTART: with cap_save_wf, the complex wave function of each
 ! converged eta is saved in the cap group of the EZFIO (the last one is kept).
-! With cap_restart_wf, the first eta starts from it instead of the bootstrap
-! set, truncated by configurations to 1-cap_restart_tol of its weight
-! (cs_truncate_wf), its complex coefficients being the Davidson guess, to
-! resume an interrupted scan (eta_cap set to the eta following the saved one).
+! With cap_restart_wf, the first eta starts from it as a warm start (same
+! truncation), to resume an interrupted scan (eta_cap set to the eta following
+! the saved one).
   END_DOC
 
   integer                        :: i,j,k,l
@@ -48,7 +54,9 @@ subroutine run_stochastic_cap_cipsi_per_eta(Ev,PT2)
   complex*16, allocatable        :: tmp_cap(:,:)
   integer(bit_kind), allocatable :: tmp_det(:,:,:)
 
-  ! restart: wave function saved by cap_save_wf (first eta only), truncated
+  ! warm start: truncated wave function of the previous eta (or saved one)
+  logical                        :: warm
+  ! restart: wave function saved by cap_save_wf (first eta only)
   logical                        :: restart
   integer                        :: n_rs, n_keep
   double precision               :: eta_rs
@@ -157,7 +165,8 @@ subroutine run_stochastic_cap_cipsi_per_eta(Ev,PT2)
                                      ' -- eta = ', eta_cap
     write(*,'(A)') '################################################################################'
 
-    ! RESTART (first eta only): the saved wave function, truncated
+    ! RESTART (first eta only): the saved wave function plays the role of the
+    ! converged wave function of the previous eta
     restart = .False.
     if (cap_restart_wf .and. (k_eta == 1)) then
       call cap_wf_stored(n_rs, eta_rs, restart)
@@ -165,18 +174,29 @@ subroutine run_stochastic_cap_cipsi_per_eta(Ev,PT2)
         if (allocated(tmp_cap)) deallocate(tmp_cap,tmp_det)
         allocate(tmp_cap(n_rs,N_states), tmp_det(N_int,2,n_rs))
         call cap_wf_read(n_rs, tmp_det, tmp_cap)
-        allocate(det_keep(N_int,2,n_rs), cap_keep(n_rs,N_states))
-        call cs_truncate_wf(n_rs, tmp_det, tmp_cap, cap_restart_tol, n_keep, det_keep, cap_keep)
         write(*,'(A,ES16.8,A,I10,A,ES16.8)') ' Restart from the saved CAP wave function: eta = ', &
               eta_rs, '   N_det = ', n_rs, '   -> eta = ', eta_cap
-        write(*,'(A,I10,A,I10,A,ES10.2,A)') ' Restart: ', n_keep, ' /', n_rs, &
-              ' determinants kept (discarded weight < ', cap_restart_tol, ')'
       else
         print *, 'cap_restart_wf: no usable saved CAP wave function, the first eta starts cold'
       endif
     endif
 
-    if (restart) then
+    warm = (cap_warm_start .and. (k_eta > 1)) .or. restart
+
+    if (warm) then
+      ! -----------------------------------------------------------------------
+      ! WARM START from the previous eta: its converged space and complex
+      ! eigenvectors (tmp_det, tmp_cap, set at the end of the previous inner
+      ! loop, or read from the EZFIO with cap_restart_wf), truncated to
+      ! 1-cap_warm_start_tol of the weight.
+      ! -----------------------------------------------------------------------
+      if (allocated(det_keep)) deallocate(det_keep,cap_keep)
+      allocate(det_keep(N_int,2,size(tmp_cap,1)), cap_keep(size(tmp_cap,1),N_states))
+      call cs_truncate_wf(size(tmp_cap,1), tmp_det, tmp_cap, cap_warm_start_tol, &
+                          n_keep, det_keep, cap_keep)
+      write(*,'(A,I10,A,I10,A,ES10.2,A)') ' Warm start: ', n_keep, ' /', &
+                          size(tmp_cap,1), ' determinants kept (discarded weight < ', &
+                          cap_warm_start_tol, ')'
       ! The truncated space is spin-complete; the real part of the coefficients
       ! only sets up the real quantities (make_s2_eigenfunction, diagonalize_CI)
       N_det = n_keep
@@ -198,11 +218,11 @@ subroutine run_stochastic_cap_cipsi_per_eta(Ev,PT2)
     endif
     call diagonalize_CI
 
-    ! Initial CAP wavefunction at this eta: the saved complex coefficients
-    ! (restart) or the real coefficients (default)
+    ! Initial CAP wavefunction at this eta: the complex coefficients of the
+    ! previous eta (warm start, restart) or the real coefficients (default)
     if (allocated(psi_cap)) deallocate(psi_cap,energy,corr)
     allocate(psi_cap(N_det,N_states), energy(N_states), corr(N_states))
-    if (restart) then
+    if (warm) then
       call remap_complex_guess(n_keep, det_keep, cap_keep, psi_cap)
       deallocate(det_keep, cap_keep)
     else

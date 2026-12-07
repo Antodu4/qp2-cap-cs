@@ -48,6 +48,12 @@
 ! the extra vectors of the unconverged call. Only the columns left at 0 are
 ! filled with random vectors.
 !
+! With cs_dav_grow, diagonalize_ci_cs answers to a Davidson that does not
+! converge by a larger basis (davidson_sze_max doubled, same N_st_diag, guess:
+! all the vectors of the previous call) instead of a larger block. While the
+! basis can still grow, a call is limited to dv2_grow_cycles cycles; once the
+! memory or the number of determinants limits it, to cs_dav_max_cycles.
+!
 ! With cs_harmonic_ritz, the Ritz vectors of each state are the harmonic Ritz
 ! vectors around a target sigma_l, the Hermitian Rayleigh quotient of u_fix
 ! (input vectors of diagonalize_ci_cs): the candidates are the N_st_diag
@@ -93,6 +99,8 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   ! subspace problem, and period of the full zggev without state following
   double precision, parameter   :: dv2_sub_tol = 1.d-7
   integer, parameter            :: dv2_sub_every = 10
+  ! cs_dav_grow: number of cycles of a call while the basis can still grow
+  integer, parameter            :: dv2_grow_cycles = 2
 
   integer                       :: b, itermax, mmax, ncol, m, m1, m_prev, nq, nsel, msub
   integer                       :: iter, itertot, i, j, k, kk, l, p, info, n_best_rst, n_grace
@@ -121,6 +129,9 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   integer                       :: nr, nc, n_yc, m_yc, n_full, n_part
   complex*16, allocatable       :: Yc(:,:), ev_c(:), ev_st(:)
   double precision, allocatable :: ov_prev(:)
+  ! cs_dav_grow
+  integer                       :: n_cycles_max, n_blocks
+  logical                       :: can_grow
 
   double precision              :: dv_t(8), dv_tc(8), dv_w0
   integer                       :: n_hu
@@ -186,6 +197,13 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   nthreads_davidson = nproc_target
   TOUCH nthreads_davidson
   mmax = (itermax-1)*b
+  n_cycles_max = max(1,cs_dav_max_cycles)
+  if (cs_dav_grow) then
+    n_blocks = itermax-1
+    can_grow = (n_blocks >= davidson_sze_max) .and. (sze/b > davidson_sze_max)
+    call cs_dav_basis_info('set', n_blocks, can_grow)
+    if (can_grow) n_cycles_max = min(n_cycles_max, dv2_grow_cycles)
+  endif
   ncol = mmax + 2*b
 
   call write_int(6,N_st,'Number of states')
@@ -261,13 +279,13 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   call wall_time(dv_w0)
 
   ! Guess: same random completion as the former Davidson. The non-zero vectors
-  ! are kept with cs_dav_retry_ritz and cs_dav_recycle
+  ! are kept with cs_dav_retry_ritz, cs_dav_recycle and cs_dav_grow
   ! ----------------------------------------------------
   do l = 1, N_st
     u_inp(1:sze,l) = u_in(1:sze,l)
   enddo
   do k=N_st+1,b
-    if (cs_dav_retry_ritz .or. cs_dav_recycle) then
+    if (cs_dav_retry_ritz .or. cs_dav_recycle .or. cs_dav_grow) then
       if (maxval(cdabs(u_in(1:sze,k))) > 0.d0) cycle
     endif
     do i=1,sze
@@ -331,7 +349,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   do while (.not. converged)
     itertot = itertot + 1
     ! The cycles cut by a restart from the best vectors are not counted
-    if (itertot - n_best_rst > max(1,cs_dav_max_cycles)) exit
+    if (itertot - n_best_rst > n_cycles_max) exit
     dv_tc = dv_t
     iter = 0
     diverged = .False.
@@ -960,7 +978,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   endif
 
   if (cs_dav_debug) then
-    write(6,'(A,I4,A,L2,A,I4,A,3I6)') ' DV end  cycles', min(itertot, max(1,cs_dav_max_cycles)+n_best_rst), &
+    write(6,'(A,I4,A,L2,A,I4,A,3I6)') ' DV end  cycles', min(itertot, n_cycles_max+n_best_rst), &
         '  converged', converged, '  thick restarts', n_thick,                                &
         '  max-overlap rejected by S2 / Im / window', n_rej_s2, n_rej_im, n_rej_win
     write(6,'(A,I4)') ' DV2 best restarts', n_best_rst

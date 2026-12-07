@@ -73,6 +73,9 @@ subroutine diagonalize_ci_cs(u_in, energy, corr)
 
      integer :: N_states_diag_save, n_retry, n_reject
      logical :: from_ref, accepted
+     integer :: sze_max_save, n_blocks, n_renew
+     logical :: can_grow
+     sze_max_save = davidson_sze_max
      N_states_diag_save = N_states_diag
      n_retry  = 0
      n_reject = 0
@@ -92,7 +95,8 @@ subroutine diagonalize_ci_cs(u_in, energy, corr)
        ! cs_dav_retry_ritz: call Davidson again with the same N_states_diag and
        ! the Ritz vectors of the previous call (all the N_states_diag columns of
        ! ci_eigenvectors_cs), at most cs_dav_max_restart times if positive
-       if (cs_dav_retry_ritz) then
+       ! cs_dav_grow: same retry, with a basis twice as large
+       if (cs_dav_retry_ritz .or. (cs_dav_grow .and. cs_dav_2)) then
          if ((cs_dav_max_restart > 0) .and. (n_retry > cs_dav_max_restart)) then
            print *, ''
            print *, '!!! WARNING: complex Davidson not converged after', n_retry-1,          &
@@ -104,6 +108,21 @@ subroutine diagonalize_ci_cs(u_in, energy, corr)
          if (cs_dav_debug) then
            write(6,'(A,I4,A,I5,A)') ' DV retry', n_retry, '  N_states_diag', N_states_diag, &
                '  guess: Ritz vectors of the previous call'
+         endif
+         if (cs_dav_grow .and. cs_dav_2 .and. (.not. from_ref)) then
+           call cs_dav_basis_info('get', n_blocks, can_grow)
+           if (can_grow) then
+             davidson_sze_max = 2*davidson_sze_max
+             write(6,'(A,I4,A,I6,A,I6,A)') ' cs_dav_grow: retry', n_retry, '  basis of', n_blocks, &
+                 ' blocks ->', davidson_sze_max, ' blocks (if the memory allows it)'
+           else
+             ! The basis cannot grow any more: the last half of the extra
+             ! vectors is renewed (0: random vectors in the Davidson)
+             n_renew = (N_states_diag - N_states) / 2
+             ci_eigenvectors_cs(1:N_det,N_states_diag-n_renew+1:N_states_diag) = (0.d0,0.d0)
+             write(6,'(A,I4,A,I6,A,I5,A)') ' cs_dav_grow: retry', n_retry, '  largest basis reached,', &
+                 n_blocks, ' blocks;', n_renew, ' extra vectors renewed'
+           endif
          endif
          ! Restart from the reference after a rejected root
          if (from_ref) then
@@ -191,6 +210,7 @@ subroutine diagonalize_ci_cs(u_in, energy, corr)
        call cs_dav_trajectory('record', e_dav, ci_s2_cs, accepted)
      endif
      deallocate(u_fix, e_dav)
+     davidson_sze_max = sze_max_save
 
      ! cs_dav_recycle: extra vectors kept for the next call
      if (cs_dav_recycle .and. cs_dav_2) then

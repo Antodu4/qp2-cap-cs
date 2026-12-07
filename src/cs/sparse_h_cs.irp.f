@@ -357,6 +357,9 @@ subroutine cs_sparse_h_s2_u(v_0, s_0, u_0, N_st, sze)
   integer                   :: i, j, k, l
   integer*8                 :: p
 
+  ! Only used in the OpenMP directive, which IRPF90 does not read
+  PROVIDE nthreads_davidson
+
   e_itheta = dcmplx(dcos(theta_cs), -dsin(theta_cs))
   allocate(u_t(N_st,sze), v_t(N_st,sze), s_t(N_st,sze))
 

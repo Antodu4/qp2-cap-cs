@@ -42,6 +42,12 @@
 ! vectors closest to the states in the complex plane, instead of the lowest
 ! ones. Not available with cs_harmonic_ritz (ignored).
 !
+! With cs_dav_recycle, the extra vectors of the block (N_st+1 to N_st_diag) are
+! those of the previous call of diagonalize_ci_cs, mapped onto the current
+! determinants (dav_recycle_cs.irp.f), and the retries of diagonalize_ci_cs keep
+! the extra vectors of the unconverged call. Only the columns left at 0 are
+! filled with random vectors.
+!
 ! With cs_harmonic_ritz, the Ritz vectors of each state are the harmonic Ritz
 ! vectors around a target sigma_l, the Hermitian Rayleigh quotient of u_fix
 ! (input vectors of diagonalize_ci_cs): the candidates are the N_st_diag
@@ -254,13 +260,14 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   n_hu = 0
   call wall_time(dv_w0)
 
-  ! Guess: same random completion as the former Davidson
+  ! Guess: same random completion as the former Davidson. The non-zero vectors
+  ! are kept with cs_dav_retry_ritz and cs_dav_recycle
   ! ----------------------------------------------------
   do l = 1, N_st
     u_inp(1:sze,l) = u_in(1:sze,l)
   enddo
   do k=N_st+1,b
-    if (cs_dav_retry_ritz) then
+    if (cs_dav_retry_ritz .or. cs_dav_recycle) then
       if (maxval(cdabs(u_in(1:sze,k))) > 0.d0) cycle
     endif
     do i=1,sze

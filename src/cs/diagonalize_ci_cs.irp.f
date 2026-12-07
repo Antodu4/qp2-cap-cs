@@ -61,6 +61,12 @@ subroutine diagonalize_ci_cs(u_in, energy, corr)
      allocate(u_fix(N_det,N_states), e_dav(N_states))
      u_fix(1:N_det,1:N_states) = u_in(1:N_det,1:N_states)
 
+     ! cs_dav_recycle: extra vectors of the block from the previous call
+     ! (previous CIPSI iteration or previous theta) instead of random vectors
+     if (cs_dav_recycle .and. cs_dav_2) then
+       call cs_dav_recycle_vec('load', min(N_det,N_states_diag), ci_eigenvectors_cs)
+     endif
+
      call davidson_diag_HS2_complex_cs(psi_det,ci_eigenvectors_cs, ci_s2_cs, &
        size(ci_eigenvectors_cs,1),ci_electronic_energy_cs,               &
        N_det,min(N_det,N_states),min(N_det,N_states_diag),N_int,converged,u_fix)
@@ -137,6 +143,9 @@ subroutine diagonalize_ci_cs(u_in, energy, corr)
        ci_electronic_energy_cs_tmp(1:N_states_diag_save) = ci_electronic_energy_cs(1:N_states_diag_save)
        ci_eigenvectors_cs_tmp(1:N_det,1:N_states_diag_save) = ci_eigenvectors_cs(1:N_det,1:N_states_diag_save)
        ci_s2_cs_tmp(1:N_states_diag_save) = ci_s2_cs(1:N_states_diag_save)
+       ! Columns left to the random guess of the Davidson: they must be 0, since
+       ! the non-zero ones are kept with cs_dav_recycle
+       ci_eigenvectors_cs_tmp(1:N_det,N_states_diag_save+1:N_states_diag) = (0.d0,0.d0)
        ! Restart from the reference after a rejected root (the other columns
        ! are filled by the Davidson guess)
        if (from_ref) then
@@ -182,6 +191,11 @@ subroutine diagonalize_ci_cs(u_in, energy, corr)
        call cs_dav_trajectory('record', e_dav, ci_s2_cs, accepted)
      endif
      deallocate(u_fix, e_dav)
+
+     ! cs_dav_recycle: extra vectors kept for the next call
+     if (cs_dav_recycle .and. cs_dav_2) then
+       call cs_dav_recycle_vec('store', min(N_det,N_states_diag_save), ci_eigenvectors_cs)
+     endif
 
      ! BUG (root cause of the theta=0 all-zero "Energy of the states" output):
      ! ci_eigenvectors_cs/ci_s2_cs/ci_electronic_energy_cs are never resized

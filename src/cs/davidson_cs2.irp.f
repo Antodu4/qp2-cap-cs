@@ -54,6 +54,11 @@
 ! basis can still grow, a call is limited to dv2_grow_cycles cycles; once the
 ! memory or the number of determinants limits it, to cs_dav_max_cycles.
 !
+! With cs_dav_sparse_h, the matrix elements of H, T and S2 are computed once and
+! kept in memory for the diagonalization (sparse_h_cs.irp.f), if they fit in
+! QP_MAXMEM together with the basis. The basis has the priority: the matrix is
+! freed if a larger basis (cs_dav_grow) needs its memory.
+!
 ! With cs_harmonic_ritz, the Ritz vectors of each state are the harmonic Ritz
 ! vectors around a target sigma_l, the Hermitian Rayleigh quotient of u_fix
 ! (input vectors of diagonalize_ci_cs): the candidates are the N_st_diag
@@ -67,6 +72,7 @@
 
 subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_st_diag_in,Nint,converged,u_fix)
   use bitmasks
+  use sparse_h_cs_module
   implicit none
   BEGIN_DOC
   ! Complex Davidson for CS, version 2 (cs_dav_2). See the header of davidson_cs2.irp.f.
@@ -132,6 +138,8 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   ! cs_dav_grow
   integer                       :: n_cycles_max, n_blocks
   logical                       :: can_grow
+  ! cs_dav_sparse_h
+  integer                       :: itermax_req
 
   double precision              :: dv_t(8), dv_tc(8), dv_w0
   integer                       :: n_hu
@@ -168,6 +176,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   ! columns (two blocks of work space for the Ritz vectors and the restart)
   nproc_target = nproc
   maxab = max(N_det_alpha_unique, N_det_beta_unique)+1
+  itermax_req = itermax
   call resident_memory(rss)
   do
     ncol = (itermax-1)*b + 2*b
@@ -188,6 +197,13 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
       exit
     endif
     if (r1+rss < qp_max_mem) exit
+    if (shc_stored) then
+      ! The basis has the priority over the stored H (cs_dav_sparse_h)
+      print *, 'cs_dav_sparse_h: stored H freed, memory needed by the basis'
+      call cs_sparse_h_free
+      call resident_memory(rss)
+      cycle
+    endif
     if (itermax > 3) then
       itermax = itermax - 1
     else
@@ -205,6 +221,15 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
     if (can_grow) n_cycles_max = min(n_cycles_max, dv2_grow_cycles)
   endif
   ncol = mmax + 2*b
+
+  ! cs_dav_sparse_h: H stored if it fits with the whole basis
+  if (cs_dav_sparse_h .and. (.not. shc_stored)) then
+    if (itermax == itermax_req) then
+      call cs_sparse_h_build(0.95d0*(qp_max_mem - r1 - rss))
+    else
+      print *, 'cs_dav_sparse_h: H not stored, the basis is already limited by the memory'
+    endif
+  endif
 
   call write_int(6,N_st,'Number of states')
   call write_int(6,b,'Number of states in diagonalization')
@@ -316,7 +341,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   if (cs_harmonic_ritz .or. window_on) then
     allocate(u_wr(sze,N_st), w_wr(sze,N_st), s_wr(sze,N_st))
     u_wr(1:sze,1:N_st) = u_fix(1:sze,1:N_st)
-    call H_S2_u_0_nstates_openmp_complex_cs(w_wr,s_wr,u_wr,N_st,sze)
+    call cs_h_s2_u(w_wr,s_wr,u_wr,N_st,sze)
     n_hu += N_st
     do l = 1, N_st
       sigma(l) = sum(dconjg(u_wr(1:sze,l)) * w_wr(1:sze,l)) / sum(dconjg(u_wr(1:sze,l)) * u_wr(1:sze,l))
@@ -335,7 +360,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   enddo
   call ortho_qr_complex(U,size(U,1),sze,b)
   call dv_lap(dv_t, 1, dv_w0)
-  call H_S2_u_0_nstates_openmp_complex_cs(W,S_d,U,b,sze)
+  call cs_h_s2_u(W,S_d,U,b,sze)
   n_hu += b
   do k = 1, b
     S(1:sze,k) = cmplx(real(dble(S_d(1:sze,k))), real(dimag(S_d(1:sze,k))))
@@ -823,7 +848,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
       call dv2_orthonormalize_block(U, size(U,1), sze, m, b)
       call dv_lap(dv_t, 1, dv_w0)
 
-      call H_S2_u_0_nstates_openmp_complex_cs(W(1,m+1),S_d,U(1,m+1),b,sze)
+      call cs_h_s2_u(W(1,m+1),S_d,U(1,m+1),b,sze)
       n_hu += b
       do k = 1, b
         S(1:sze,m+k) = cmplx(real(dble(S_d(1:sze,k))), real(dimag(S_d(1:sze,k))))
@@ -902,7 +927,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
       n_high  = 0
       call ortho_qr_complex(U,size(U,1),sze,b)
       call dv_lap(dv_t, 1, dv_w0)
-      call H_S2_u_0_nstates_openmp_complex_cs(W,S_d,U,b,sze)
+      call cs_h_s2_u(W,S_d,U,b,sze)
       n_hu += b
       do k = 1, b
         S(1:sze,k) = cmplx(real(dble(S_d(1:sze,k))), real(dimag(S_d(1:sze,k))))

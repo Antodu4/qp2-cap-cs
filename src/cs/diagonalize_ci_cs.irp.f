@@ -212,6 +212,9 @@ subroutine diagonalize_ci_cs(u_in, energy, corr)
      deallocate(u_fix, e_dav)
      davidson_sze_max = sze_max_save
 
+     ! cs_dav_sparse_h: the stored H is only kept during the diagonalization
+     if (cs_dav_sparse_h) call cs_sparse_h_free
+
      ! cs_dav_recycle: extra vectors kept for the next call
      if (cs_dav_recycle .and. cs_dav_2) then
        call cs_dav_recycle_vec('store', min(N_det,N_states_diag_save), ci_eigenvectors_cs)

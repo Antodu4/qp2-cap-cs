@@ -68,16 +68,50 @@ subroutine diagonalize_ci_cs(u_in, energy, corr)
      allocate(u_ref(N_det,N_states))
      u_ref(1:N_det,1:N_states) = u_in(1:N_det,1:N_states)
 
+     ! cs_dav_2: extra vectors of the block from the previous call
+     ! (previous CIPSI iteration or previous theta) instead of random vectors
+     if (cs_dav_2) then
+       call dv2cs_recycle('load', min(N_det,N_states_diag), ci_eigenvectors_cs)
+     endif
+
      call davidson_diag_HS2_complex_cs(psi_det,ci_eigenvectors_cs, ci_s2_cs, &
        size(ci_eigenvectors_cs,1),ci_electronic_energy_cs,               &
        N_det,min(N_det,N_states),min(N_det,N_states_diag),N_int,converged,u_ref)
 
      integer :: N_states_diag_save
+     integer :: sze_max_save, n_retry, n_blocks, n_renew
+     logical :: can_grow
      N_states_diag_save = N_states_diag
+     sze_max_save = davidson_sze_max
+     n_retry = 0
      do while (.not.converged)
        complex*16, allocatable :: ci_electronic_energy_cs_tmp (:)
        complex*16, allocatable :: ci_eigenvectors_cs_tmp (:,:)
        complex*16, allocatable :: ci_s2_cs_tmp (:)
+
+       n_retry += 1
+
+       ! cs_dav_2: same N_states_diag, all the vectors of the previous call
+       ! as guess, and a basis twice as large
+       if (cs_dav_2) then
+         call dv2cs_basis_info('get', n_blocks, can_grow)
+         if (can_grow) then
+           davidson_sze_max = 2*davidson_sze_max
+           write(6,'(A,I4,A,I6,A,I6,A)') ' cs_dav_2: retry', n_retry, '  basis of', n_blocks, &
+               ' blocks ->', davidson_sze_max, ' blocks (if the memory allows it)'
+         else
+           ! The basis cannot grow any more: the last half of the extra
+           ! vectors is renewed (0: random vectors in the Davidson)
+           n_renew = (N_states_diag - N_states) / 2
+           ci_eigenvectors_cs(1:N_det,N_states_diag-n_renew+1:N_states_diag) = (0.d0,0.d0)
+           write(6,'(A,I4,A,I6,A,I5,A)') ' cs_dav_2: retry', n_retry, '  largest basis reached,', &
+               n_blocks, ' blocks;', n_renew, ' extra vectors renewed'
+         endif
+         call davidson_diag_HS2_complex_cs(psi_det,ci_eigenvectors_cs, ci_s2_cs, &
+           size(ci_eigenvectors_cs,1),ci_electronic_energy_cs,               &
+           N_det,min(N_det,N_states),min(N_det,N_states_diag),N_int,converged,u_ref)
+         cycle
+       endif
 
        N_states_diag  *= 2
 
@@ -127,6 +161,12 @@ subroutine diagonalize_ci_cs(u_in, energy, corr)
      endif
 
      deallocate(u_ref)
+     davidson_sze_max = sze_max_save
+
+     ! cs_dav_2: extra vectors kept for the next call
+     if (cs_dav_2) then
+       call dv2cs_recycle('store', min(N_det,N_states_diag), ci_eigenvectors_cs)
+     endif
 
    else if (diag_algorithm == "Lapack") then
 

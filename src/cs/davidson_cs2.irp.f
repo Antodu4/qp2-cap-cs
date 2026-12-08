@@ -4,9 +4,8 @@
 ! (diagonalization_hs2_complex_cs.irp.f): N_st_diag Ritz vectors normalized
 ! with the Hermitian product in u_in, their electronic energies and S2. The
 ! algorithm is the same (block Davidson with the diagonal preconditioner,
-! Rayleigh-Ritz in an orthonormal basis, at most 7 cycles, same S2 filter and
-! same reference of the state following), but the subspace is handled
-! incrementally:
+! Rayleigh-Ritz in an orthonormal basis, same S2 filter and same reference of
+! the state following), but the subspace is handled incrementally:
 !
 !   - only the new block is orthogonalized against the basis U (block
 !     classical Gram-Schmidt in two passes, QR of the block, one more pass),
@@ -27,7 +26,36 @@
 !     the Davidson restarts from it (at most dv2_max_best_restarts times, no
 !     test in the dv2_grace iterations after such a restart, the cut cycle is
 !     not counted), and it is returned when the Davidson does not converge;
-!   - the subspace problem is solved by zggev without left eigenvectors.
+!   - the subspace problem is solved by a block inverse iteration in most
+!     iterations, by zggev without left eigenvectors otherwise;
+!   - the extra vectors of the block are reused from one diagonalization to the
+!     next one, and a Davidson that does not converge is called again with a
+!     larger basis instead of a larger block.
+!
+! Subspace problem: the full zggev (m x m, all the Ritz vectors) is replaced,
+! in most iterations, by a block inverse iteration on the nc = 2 N_st_diag Ritz vectors closest to the followed states
+! (dv2cs_sub_inverse): one LU factorization of h - sigma per group of states,
+! then a Rayleigh-Ritz of size nc. The full zggev is still done
+!   - while the subspace is small (m <= 4 nc), where it is cheap;
+!   - before accepting the convergence, and before each restart;
+!   - when the result is doubtful: inverse iteration not converged, filters
+!     relaxed, or overlap with the reference dropping by more than 10% in one
+!     iteration;
+!   - every dv2_sub_every iterations without state following, to detect a new
+!     lower root.
+! With state following, the extra vectors of the block are then the Ritz
+! vectors closest to the states in the complex plane, instead of the lowest
+! ones.
+!
+! Guess: the extra vectors of the block (N_st+1 to N_st_diag) are those of the
+! previous call of diagonalize_ci_cs, mapped onto the current determinants
+! (dv2cs_recycle). Only the columns of u_in left at 0 are filled with random
+! vectors.
+!
+! Retries: diagonalize_ci_cs answers to a Davidson that does not converge by a
+! larger basis (davidson_sze_max doubled, same N_st_diag, guess: all the vectors
+! of the previous call) instead of a larger block. While the basis can still grow, a call is limited to dv2_grow_cycles cycles; once the
+! memory or the number of determinants limits it, to dv2_max_cycles.
 !
 ! disk_based_davidson is not supported (the basis is kept in memory).
 ! The CAP counterpart is src/cap/davidson_cap2.irp.f (cap_dav_2).
@@ -65,6 +93,12 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   double precision, parameter   :: dv2_div_overlap = 0.9d0
   double precision, parameter   :: dv2_div_de = 1.d-3
   integer, parameter            :: dv2_grace = 5
+  ! Inverse iteration: largest residual (Ha) accepted for the eigenvectors of
+  ! the subspace problem, and period of the full zggev without state following
+  double precision, parameter   :: dv2_sub_tol = 1.d-7
+  integer, parameter            :: dv2_sub_every = 10
+  ! Number of cycles of a call while the basis can still grow
+  integer, parameter            :: dv2_grow_cycles = 2
 
   integer                       :: b, itermax, mmax, ncol, m, m1, nsel
   integer                       :: iter, itertot, i, j, k, kk, l, p, info, n_best_rst, n_grace
@@ -85,6 +119,15 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   logical, allocatable          :: fin(:), state_ok(:), s2_loose(:), used(:), div_st(:)
   integer, allocatable          :: iorder(:), sel(:), chosen(:), pass_of(:), n_high(:)
 
+  ! Inverse iteration in the subspace
+  logical                       :: partial, force_full, sub_ok, stop_now
+  integer                       :: nr, nc, n_yc, m_yc, n_full, n_part
+  complex*16, allocatable       :: Yc(:,:), ev_c(:), ev_st(:)
+  double precision, allocatable :: ov_prev(:)
+  ! Size of the basis
+  integer                       :: n_cycles_max, n_blocks
+  logical                       :: can_grow
+
   logical, external             :: qp_stop, dv2cs_accept
 
   include 'constants.include.F'
@@ -100,6 +143,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
 
   ! Same maximum size of the subspace as the former Davidson: itermax-1 blocks
   itermax = max(2,min(davidson_sze_max, sze/b))+1
+  nc = 2*b
   ! Total energy = electronic energy + e^{-i*theta} * nuclear repulsion
   e_nuc = dcmplx(dcos(theta_cs), -dsin(theta_cs)) * dcmplx(nuclear_repulsion, 0d0)
 
@@ -123,6 +167,8 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
                 + 2.d0*6.d0*dble(b)*N_det             &! u_t, v_t, s_t in H_S2_u_0
                 + 0.5d0*maxab                         &
                 + nproc_target*(1.d0*N_int*maxab + 3.5d0*maxab) ) / 1024.d0**3
+    ! LU factors of dv2cs_sub_inverse (one per group of states, at most N_st)
+    r1 = r1 + 16.d0 * ( dble(N_st)*dble(ncol)**2 + 3.d0*dble(nc)*ncol ) / 1024.d0**3
     if (nproc_target == 0) then
       call check_mem(r1,irp_here)
       nproc_target = 1
@@ -138,6 +184,11 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   nthreads_davidson = nproc_target
   TOUCH nthreads_davidson
   mmax = (itermax-1)*b
+  n_cycles_max = dv2_max_cycles
+  n_blocks = itermax-1
+  can_grow = (n_blocks >= davidson_sze_max) .and. (sze/b > davidson_sze_max)
+  call dv2cs_basis_info('set', n_blocks, can_grow)
+  if (can_grow) n_cycles_max = dv2_grow_cycles
   ncol = mmax + 2*b
 
   call write_int(6,N_st,'Number of states')
@@ -174,8 +225,16 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   allocate(ov_best(N_st), div_st(N_st), n_high(N_st))
   allocate(fin(ncol), state_ok(ncol), s2_loose(ncol), used(ncol))
   allocate(iorder(ncol), sel(b), chosen(N_st), pass_of(N_st))
+  allocate(ev_st(N_st), ov_prev(N_st), Yc(ncol,nc), ev_c(nc))
 
   converged  = .False.
+  force_full = .False.
+  n_yc       = 0
+  m_yc       = 0
+  n_full     = 0
+  n_part     = 0
+  ev_st      = (0.d0,0.d0)
+  ov_prev    = 0.d0
   n_best_rst = 0
   n_grace    = 0
   n_high     = 0
@@ -183,9 +242,11 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   res        = huge(1.d0)
   res_best   = huge(1.d0)
 
-  ! Guess: same random completion as the former Davidson
+  ! Guess: same random completion as the former Davidson. The non-zero vectors
+  ! are kept (previous diagonalization or previous call)
   ! ----------------------------------------------------
   do k=N_st+1,b
+    if (maxval(cdabs(u_in(1:sze,k))) > 0.d0) cycle
     do i=1,sze
       call random_number(r1)
       call random_number(r2)
@@ -224,7 +285,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   do while (.not. converged)
     itertot = itertot + 1
     ! The cycles cut by a restart from the best vectors are not counted
-    if (itertot - n_best_rst > dv2_max_cycles) exit
+    if (itertot - n_best_rst > n_cycles_max) exit
     iter = 0
     diverged = .False.
     div_st   = .False.
@@ -232,34 +293,52 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
     do
       iter = iter + 1
 
+      ! Block inverse iteration instead of the full zggev
+      partial = (.not. force_full) .and. (m > 4*nc) .and. (n_yc == nc)
+      if (partial .and. (.not. state_following)) partial = (mod(iter,dv2_sub_every) /= 0)
+      force_full = .False.
+
       ! Subspace problem and selection of the Ritz vectors (ysel, b columns)
       ! --------------------------------------------------------------------
-      A(1:m,1:m) = h(1:m,1:m)
-      B_(1:m,1:m) = (0.d0,0.d0)
-      do k = 1, m
-        B_(k,k) = (1.d0,0.d0)
-      enddo
-      call dv2cs_zggev(A, B_, size(A,1), m, ev, Y, size(Y,1), fin, info)
-      call dv2cs_ritz_values(m, h, sp, size(h,1), Y, size(Y,1), lam, s2v, T, size(T,1))
-      call dv2cs_filters(m, s2v, state_ok, s2_loose)
+      if (partial) then
+        call dv2cs_sub_inverse(m, h, size(h,1), nc, Yc, size(Yc,1), m_yc, ev_c, N_st, ev_st, &
+            state_following, dv2_sub_tol, ev, Y, size(Y,1), fin, sub_ok)
+        if (.not. sub_ok) partial = .False.
+      endif
+      ! nr: number of Ritz vectors available
+      if (partial) then
+        nr = nc
+        n_part += 1
+      else
+        nr = m
+        n_full += 1
+        A(1:m,1:m) = h(1:m,1:m)
+        B_(1:m,1:m) = (0.d0,0.d0)
+        do k = 1, m
+          B_(k,k) = (1.d0,0.d0)
+        enddo
+        call dv2cs_zggev(A, B_, size(A,1), m, ev, Y, size(Y,1), fin, info)
+      endif
+      call dv2cs_ritz_values(m, nr, h, sp, size(h,1), Y, size(Y,1), lam, s2v, T, size(T,1))
+      call dv2cs_filters(nr, s2v, state_ok, s2_loose)
 
       if (state_following) then
-        call zgemm('C','N', m, N_st, m, (1.d0,0.d0), Y, size(Y,1), c_ref, size(c_ref,1), &
+        call zgemm('C','N', nr, N_st, m, (1.d0,0.d0), Y, size(Y,1), c_ref, size(c_ref,1), &
             (0.d0,0.d0), T, size(T,1))
         do l = 1, N_st
-          do k = 1, m
+          do k = 1, nr
             ov(k,l) = cdabs(T(k,l))
           enddo
         enddo
       endif
 
       ! Candidates by increasing real part of the energy
-      do k = 1, m
+      do k = 1, nr
         iorder(k) = k
         ere(k) = dble(lam(k))
         if (.not. fin(k)) ere(k) = huge(1.d0)
       enddo
-      call dsort(ere, iorder, m)
+      call dsort(ere, iorder, nr)
 
       ! Global assignment: the pair (Ritz vector, state) of largest overlap
       ! first (lowest energy first without state following), a vector is
@@ -267,7 +346,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
       ! the states left without a candidate: cs_sf_s2_tol, then 0.6, then none.
       chosen = 0
       pass_of = 0
-      used(1:m) = .False.
+      used(1:nr) = .False.
       do p = 1, 3
         do
           best = -huge(1.d0)
@@ -275,7 +354,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
           lbest = 0
           do l = 1, N_st
             if (chosen(l) /= 0) cycle
-            do kk = 1, m
+            do kk = 1, nr
               k = iorder(kk)
               if (used(k) .or. (.not. fin(k))) cycle
               if (.not. dv2cs_accept(p, state_ok(k), s2_loose(k))) cycle
@@ -298,6 +377,61 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
         enddo
         if (minval(chosen) > 0) exit
       enddo
+
+      ! Doubtful result of the inverse iteration: same subspace, full zggev
+      if (partial) then
+        sub_ok = (minval(chosen) > 0) .and. (maxval(pass_of) == 1)
+        do l = 1, N_st
+          if (.not. sub_ok) exit
+          if (state_following) sub_ok = (ov(chosen(l),l) > 0.9d0*ov_prev(l))
+          if (sub_ok) then
+            k = chosen(l)
+            call zgemv('N', m, m, (1.d0,0.d0), h, size(h,1), Y(1,k), 1, (0.d0,0.d0), T, 1)
+            T(1:m,1) = T(1:m,1) - ev(k)*Y(1:m,k)
+            sub_ok = dsqrt(sum(dble(T(1:m,1))**2 + dimag(T(1:m,1))**2)) < dv2_sub_tol
+          endif
+        enddo
+        if (.not. sub_ok) then
+          force_full = .True.
+          iter = iter - 1
+          cycle
+        endif
+      endif
+
+      ! With state following: candidates by increasing distance to the states
+      if (state_following .and. (minval(chosen) > 0)) then
+        do k = 1, nr
+          iorder(k) = k
+          ere(k) = huge(1.d0)
+          if (.not. fin(k)) cycle
+          do l = 1, N_st
+            ere(k) = min(ere(k), cdabs(ev(k) - ev(chosen(l))))
+          enddo
+        enddo
+        call dsort(ere, iorder, nr)
+      endif
+
+      ! Starting block and targets of the next inverse iteration
+      n_yc = 0
+      m_yc = m
+      if (minval(chosen) > 0) then
+        do l = 1, N_st
+          n_yc += 1
+          Yc(1:m,n_yc) = Y(1:m,chosen(l))
+          ev_c(n_yc) = ev(chosen(l))
+          ev_st(l)   = ev(chosen(l))
+          if (state_following) ov_prev(l) = ov(chosen(l),l)
+        enddo
+        do kk = 1, nr
+          if (n_yc == nc) exit
+          k = iorder(kk)
+          if ((.not. fin(k)) .or. any(chosen(1:N_st) == k)) cycle
+          n_yc += 1
+          Yc(1:m,n_yc) = Y(1:m,k)
+          ev_c(n_yc) = ev(k)
+        enddo
+      endif
+
       do l = 1, N_st
         if (pass_of(l) == 2) then
           print *, 'cs_dav_2: no candidate with |S2-expected_s2| <', cs_sf_s2_tol, &
@@ -308,13 +442,14 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
       enddo
 
       ! Order: the states, then the other vectors that pass the filter by
-      ! increasing energy, then the remaining ones
+      ! increasing energy (distance to the states with state following), then
+      ! the remaining ones
       nsel = 0
       do l = 1, N_st
         nsel += 1
         sel(nsel) = max(1,chosen(l))
       enddo
-      do kk = 1, m
+      do kk = 1, nr
         if (nsel == b) exit
         k = iorder(kk)
         if (used(k) .or. (.not. state_ok(k)) .or. (.not. fin(k))) cycle
@@ -322,7 +457,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
         sel(nsel) = k
         used(k) = .True.
       enddo
-      do kk = 1, m
+      do kk = 1, nr
         if (nsel == b) exit
         k = iorder(kk)
         if (used(k)) cycle
@@ -392,8 +527,19 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
         print *, 'Davidson failed'
         stop -1
       endif
+      stop_now = .False.
       if (.not. converged) then
-        if (qp_stop()) converged = .True.
+        stop_now = qp_stop()
+        if (stop_now) converged = .True.
+      endif
+
+      ! Full zggev in the same subspace before accepting the convergence and
+      ! before a restart
+      if (partial .and. (.not. stop_now) .and. (converged .or. (m + b > mmax))) then
+        converged  = .False.
+        force_full = .True.
+        iter = iter - 1
+        cycle
       endif
 
       if (converged) then
@@ -556,6 +702,8 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
     write_buffer = trim(write_buffer)//' ================ ================ ========== ========== =========='
   enddo
   write(6,'(A)') trim(write_buffer)
+  write(6,'(A,I5,A,I5)') ' cs_dav_2: subspace problems: full zggev', n_full, &
+      '  inverse iteration', n_part
   write(6,'(A)') ''
   call write_time(6)
 
@@ -564,6 +712,7 @@ subroutine davidson_cs2_hjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_st,N_
   deallocate(res, res_best, ov, ere, fin, state_ok, s2_loose, used)
   deallocate(ov_best, div_st, n_high)
   deallocate(iorder, sel, chosen, pass_of)
+  deallocate(Yc, ev_c, ev_st, ov_prev)
   FREE nthreads_davidson
 end
 
@@ -660,30 +809,180 @@ subroutine dv2cs_zggev(A, B, lda, n, ev, Y, ldy, fin, info)
 end
 
 
-subroutine dv2cs_ritz_values(m, h, sp, ldh, Y, ldy, lam, s2v, T, ldt)
+subroutine dv2cs_sub_inverse(m, h, ldh, nc, Yc, ldyc, m_yc, ev_c, N_st, ev_st, follow, tol, ev, Y, ldy, fin, ok)
   implicit none
   BEGIN_DOC
-  ! cs_dav_2: normalizes the columns of Y (Hermitian norm; U is orthonormal,
+  ! cs_dav_2: nc eigenpairs of the subspace matrix h(m,m)
+  ! close to the states, by block inverse iteration with a Rayleigh-Ritz
+  ! projection.
+  !
+  ! Yc, ev_c : nc vectors (m_yc <= m rows, the others are zero) and eigenvalues
+  ! of the previous iteration, starting block
+  !
+  ! ev_st : eigenvalues of the states at the previous iteration. The states
+  ! closer than d_group share the same shift sigma (mean of the group); each
+  ! vector of the block is iterated with the closest shift.
+  !
+  ! The shift is moved slightly off the eigenvalues, to keep the block well
+  ! conditioned: by +1.d-3 i with state following, by -1.d-2 (just below
+  ! the group in energy) otherwise.
+  !
+  ! ok is false if, after max_pass passes, the vector closest to a state has a
+  ! residual |h y - ev y| >= tol, or if a factorization failed.
+  END_DOC
+  integer, intent(in)           :: m, ldh, nc, ldyc, m_yc, N_st, ldy
+  complex*16, intent(in)        :: h(ldh,*), Yc(ldyc,nc), ev_c(nc), ev_st(N_st)
+  logical, intent(in)           :: follow
+  double precision, intent(in)  :: tol
+  complex*16, intent(out)       :: ev(*)
+  complex*16, intent(inout)     :: Y(ldy,*)
+  logical, intent(out)          :: fin(*), ok
+
+  double precision, parameter   :: d_group = 1.d-2
+  integer, parameter            :: max_pass = 8
+  integer                       :: ng, g, i, k, l, n, info, ipass, kbest
+  integer, allocatable          :: ipiv(:,:), idx(:), n_in(:), grp(:)
+  complex*16, allocatable       :: F(:,:,:), Z(:,:), R(:,:), hs(:,:), bs(:,:), ys(:,:), sigma(:), e_cur(:)
+  double precision              :: rmax, nrm
+
+  ok = .False.
+  allocate(sigma(N_st), n_in(N_st))
+
+  ! Groups of states
+  ng = 0
+  do l = 1, N_st
+    g = 0
+    do k = 1, ng
+      if (cdabs(ev_st(l) - sigma(k)) < d_group) then
+        g = k
+        exit
+      endif
+    enddo
+    if (g == 0) then
+      ng = ng + 1
+      g = ng
+      sigma(g) = ev_st(l)
+      n_in(g) = 1
+    else
+      sigma(g) = (sigma(g)*n_in(g) + ev_st(l)) / dble(n_in(g)+1)
+      n_in(g) = n_in(g) + 1
+    endif
+  enddo
+  do g = 1, ng
+    if (follow) then
+      sigma(g) = sigma(g) + (0.d0, 1.d-3)
+    else
+      sigma(g) = sigma(g) - (1.d-2, 0.d0)
+    endif
+  enddo
+
+  allocate(F(m,m,ng), ipiv(m,ng), Z(m,nc), R(m,nc), idx(nc), grp(nc), e_cur(nc))
+  allocate(hs(nc,nc), bs(nc,nc), ys(nc,nc))
+
+  ! LU factorization of h - sigma
+  do g = 1, ng
+    F(1:m,1:m,g) = h(1:m,1:m)
+    do i = 1, m
+      F(i,i,g) = F(i,i,g) - sigma(g)
+    enddo
+    call zgetrf(m, m, F(1,1,g), m, ipiv(1,g), info)
+    if (info /= 0) then
+      deallocate(sigma, n_in, F, ipiv, Z, R, idx, grp, e_cur, hs, bs, ys)
+      return
+    endif
+  enddo
+
+  Y(1:m,1:nc) = (0.d0,0.d0)
+  Y(1:m_yc,1:nc) = Yc(1:m_yc,1:nc)
+  e_cur(1:nc) = ev_c(1:nc)
+
+  do ipass = 1, max_pass
+
+    ! Inverse iteration, each vector with the closest shift
+    do k = 1, nc
+      grp(k) = 1
+      do g = 2, ng
+        if (cdabs(e_cur(k) - sigma(g)) < cdabs(e_cur(k) - sigma(grp(k)))) grp(k) = g
+      enddo
+    enddo
+    do g = 1, ng
+      n = 0
+      do k = 1, nc
+        if (grp(k) /= g) cycle
+        n = n + 1
+        idx(n) = k
+        R(1:m,n) = Y(1:m,k)
+      enddo
+      if (n == 0) cycle
+      call zgetrs('N', m, n, F(1,1,g), m, ipiv(1,g), R, m, info)
+      do i = 1, n
+        nrm = dsqrt(sum(dble(R(1:m,i))**2 + dimag(R(1:m,i))**2))
+        Z(1:m,idx(i)) = R(1:m,i) / nrm
+      enddo
+    enddo
+    call ortho_qr_complex(Z, m, m, nc)
+
+    ! Rayleigh-Ritz in the block
+    call zgemm('N','N', m, nc, m, (1.d0,0.d0), h, ldh, Z, m, (0.d0,0.d0), R, m)
+    call zgemm('C','N', nc, nc, m, (1.d0,0.d0), Z, m, R, m, (0.d0,0.d0), hs, nc)
+    bs = (0.d0,0.d0)
+    do k = 1, nc
+      bs(k,k) = (1.d0,0.d0)
+    enddo
+    call dv2cs_zggev(hs, bs, nc, nc, ev, ys, nc, fin, info)
+    if (info /= 0) exit
+    do k = 1, nc
+      nrm = dsqrt(sum(dble(ys(1:nc,k))**2 + dimag(ys(1:nc,k))**2))
+      if (nrm > 0.d0) ys(1:nc,k) = ys(1:nc,k) / nrm
+    enddo
+    call zgemm('N','N', m, nc, nc, (1.d0,0.d0), Z, m, ys, nc, (0.d0,0.d0), Y, ldy)
+    e_cur(1:nc) = ev(1:nc)
+
+    ! Residual of the vector closest to each state: h Y = R ys
+    call zgemm('N','N', m, nc, nc, (1.d0,0.d0), R, m, ys, nc, (0.d0,0.d0), Z, m)
+    rmax = 0.d0
+    do l = 1, N_st
+      kbest = 1
+      do k = 2, nc
+        if (cdabs(ev(k) - ev_st(l)) < cdabs(ev(kbest) - ev_st(l))) kbest = k
+      enddo
+      rmax = max(rmax, dsqrt(sum(cdabs(Z(1:m,kbest) - ev(kbest)*Y(1:m,kbest))**2)))
+    enddo
+    if ((ipass >= 2) .and. (rmax < tol)) then
+      ok = .True.
+      exit
+    endif
+
+  enddo
+
+  deallocate(sigma, n_in, F, ipiv, Z, R, idx, grp, e_cur, hs, bs, ys)
+end
+
+
+subroutine dv2cs_ritz_values(m, nr, h, sp, ldh, Y, ldy, lam, s2v, T, ldt)
+  implicit none
+  BEGIN_DOC
+  ! cs_dav_2: normalizes the nr columns of Y (Hermitian norm; U is orthonormal,
   ! so the Ritz vectors U y are normalized) and computes their Hermitian
   ! Rayleigh quotients lam = y^H h y and s2v = y^H sp y
   END_DOC
-  integer, intent(in)       :: m, ldh, ldy, ldt
+  integer, intent(in)       :: m, nr, ldh, ldy, ldt
   complex*16, intent(in)    :: h(ldh,*), sp(ldh,*)
   complex*16, intent(inout) :: Y(ldy,*), T(ldt,*)
-  complex*16, intent(out)   :: lam(m), s2v(m)
+  complex*16, intent(out)   :: lam(nr), s2v(nr)
   integer                   :: k
   double precision          :: nrm
 
-  do k = 1, m
+  do k = 1, nr
     nrm = dsqrt(sum(dble(Y(1:m,k))**2 + dimag(Y(1:m,k))**2))
     if (nrm > 0.d0) Y(1:m,k) = Y(1:m,k) / nrm
   enddo
-  call zgemm('N','N', m, m, m, (1.d0,0.d0), h, ldh, Y, ldy, (0.d0,0.d0), T, ldt)
-  do k = 1, m
+  call zgemm('N','N', m, nr, m, (1.d0,0.d0), h, ldh, Y, ldy, (0.d0,0.d0), T, ldt)
+  do k = 1, nr
     lam(k) = sum(dconjg(Y(1:m,k)) * T(1:m,k))
   enddo
-  call zgemm('N','N', m, m, m, (1.d0,0.d0), sp, ldh, Y, ldy, (0.d0,0.d0), T, ldt)
-  do k = 1, m
+  call zgemm('N','N', m, nr, m, (1.d0,0.d0), sp, ldh, Y, ldy, (0.d0,0.d0), T, ldt)
+  do k = 1, nr
     s2v(k) = sum(dconjg(Y(1:m,k)) * T(1:m,k))
   enddo
 end
@@ -735,4 +1034,195 @@ logical function dv2cs_accept(p, state_ok, s2_loose)
     case default
       dv2cs_accept = .True.
   end select
+end
+
+
+subroutine dv2cs_recycle(action, nvec, u)
+  use bitmasks
+  implicit none
+  BEGIN_DOC
+  ! Extra vectors of the block of the complex Davidson kept from one call of
+  ! diagonalize_ci_cs to the next one (cs_dav_2).
+  !
+  ! u : N_states vectors of the states, then nvec - N_states extra vectors, on
+  !     the current psi_det
+  !
+  ! action = 'store' : keeps the extra vectors u(:,N_states+1:nvec) with their
+  !                    determinants, in memory (single precision: they are only
+  !                    used as a guess).
+  ! action = 'load'  : maps the vectors kept by the last 'store' onto the current
+  !                    psi_det, which may be larger (next CIPSI iteration),
+  !                    smaller (truncation at the next theta) or the same (scan
+  !                    of theta in a fixed space), and writes them in
+  !                    u(:,N_states+1:nvec). The states are not modified.
+  !                    A vector is dropped if less than w_min of its weight is
+  !                    left in the current space, or if it is almost a linear
+  !                    combination of the states and of the previous vectors.
+  !                    The columns left are set to 0: the Davidson fills them
+  !                    with random vectors. The vectors kept are freed.
+  END_DOC
+  character*(*), intent(in)      :: action
+  integer, intent(in)            :: nvec
+  complex*16, intent(inout)      :: u(N_det,nvec)
+
+  integer, save                  :: n_old = 0, nv_old = 0
+  integer(bit_kind), allocatable, save :: det_old(:,:,:)
+  complex*8, allocatable, save   :: vec_old(:,:)
+
+  ! Smallest weight left after the mapping, and smallest norm left after the
+  ! orthogonalization of a normalized vector
+  double precision, parameter    :: w_min = 1.d-1, o_min = 1.d-1
+
+  integer, external              :: get_index_in_psi_det_sorted_bit
+  integer(bit_kind), allocatable :: det_srt(:,:,:)
+  double precision, allocatable  :: pos(:,:), pos_srt(:,:)
+  complex*16, allocatable        :: q(:,:)
+  integer, allocatable           :: new_of(:), iorder(:)
+  double precision               :: norm
+  complex*16                     :: zz
+  logical                        :: same
+  integer                        :: i, j, k, kk, ipass, n_load, n_weight, n_dep
+
+  if (action == 'store') then
+    if (allocated(det_old)) deallocate(det_old)
+    if (allocated(vec_old)) deallocate(vec_old)
+    n_old  = 0
+    nv_old = 0
+    if (nvec <= N_states) return
+    n_old  = N_det
+    nv_old = nvec - N_states
+    allocate(det_old(N_int,2,n_old), vec_old(n_old,nv_old))
+    det_old(1:N_int,1:2,1:n_old) = psi_det(1:N_int,1:2,1:n_old)
+    do k = 1, nv_old
+      do i = 1, n_old
+        vec_old(i,k) = cmplx(real(dble(u(i,N_states+k))), real(dimag(u(i,N_states+k))))
+      enddo
+    enddo
+    return
+  endif
+
+  ! Load
+  ! ----
+  do k = N_states+1, nvec
+    u(1:N_det,k) = (0.d0,0.d0)
+  enddo
+  if ((nv_old == 0) .or. (nvec <= N_states)) return
+
+  ! Position in psi_det of each determinant kept (0 if absent)
+  allocate(new_of(n_old))
+  same = (n_old == N_det)
+  if (same) then
+    do i = 1, N_det
+      do j = 1, 2
+        do k = 1, N_int
+          if (det_old(k,j,i) /= psi_det(k,j,i)) same = .False.
+        enddo
+      enddo
+      if (.not. same) exit
+    enddo
+  endif
+  if (same) then
+    do i = 1, n_old
+      new_of(i) = i
+    enddo
+  else
+    ! Same mapping as remap_complex_guess
+    allocate(det_srt(N_int,2,N_det), pos(N_det,1), pos_srt(N_det,1), iorder(N_det))
+    do i = 1, N_det
+      pos(i,1) = dble(i)
+    enddo
+    call sort_dets_by_det_search_key(N_det, psi_det, pos, N_det, det_srt, pos_srt, iorder, 1)
+    PROVIDE psi_det_sorted_bit
+    do i = 1, n_old
+      new_of(i) = 0
+      k = get_index_in_psi_det_sorted_bit(det_old(1,1,i), N_int)
+      if (k > 0) new_of(i) = nint(pos_srt(k,1))
+    enddo
+    deallocate(det_srt, pos, pos_srt, iorder)
+  endif
+
+  ! Orthonormal basis of the states
+  allocate(q(N_det,N_states))
+  q(1:N_det,1:N_states) = u(1:N_det,1:N_states)
+  call ortho_qr_complex(q, size(q,1), N_det, N_states)
+
+  n_load   = 0
+  n_weight = 0
+  n_dep    = 0
+  do kk = 1, nv_old
+    if (N_states + n_load == nvec) exit
+    k = N_states + n_load + 1
+
+    u(1:N_det,k) = (0.d0,0.d0)
+    do i = 1, n_old
+      if (new_of(i) > 0) u(new_of(i),k) = dcmplx(dble(real(vec_old(i,kk))), dble(aimag(vec_old(i,kk))))
+    enddo
+    norm = sum(dble(u(1:N_det,k))**2 + dimag(u(1:N_det,k))**2)
+
+    ! The vectors kept have a Hermitian norm of 1: norm is the weight left
+    if (norm < w_min) then
+      n_weight += 1
+      u(1:N_det,k) = (0.d0,0.d0)
+      cycle
+    endif
+    u(1:N_det,k) = u(1:N_det,k) / dsqrt(norm)
+
+    ! Orthogonalization to the states and to the previous vectors
+    do ipass = 1, 2
+      do j = 1, N_states
+        zz = sum(dconjg(q(1:N_det,j)) * u(1:N_det,k))
+        u(1:N_det,k) = u(1:N_det,k) - zz * q(1:N_det,j)
+      enddo
+      do j = N_states+1, k-1
+        zz = sum(dconjg(u(1:N_det,j)) * u(1:N_det,k))
+        u(1:N_det,k) = u(1:N_det,k) - zz * u(1:N_det,j)
+      enddo
+    enddo
+    norm = dsqrt(sum(dble(u(1:N_det,k))**2 + dimag(u(1:N_det,k))**2))
+    if (norm < o_min) then
+      n_dep += 1
+      u(1:N_det,k) = (0.d0,0.d0)
+      cycle
+    endif
+    u(1:N_det,k) = u(1:N_det,k) / norm
+    n_load += 1
+  enddo
+
+  write(6,'(A,I5,A,I5,A,I5,A,I5,A,I10,A,I10)') ' cs_dav_2: ', n_load, ' vectors reused of', nv_old, &
+      '  (dropped: weight', n_weight, ', dependent', n_dep, ')  N_det', n_old, ' ->', N_det
+
+  deallocate(new_of, q, det_old, vec_old)
+  n_old  = 0
+  nv_old = 0
+end
+
+
+subroutine dv2cs_basis_info(action, n_blocks, can_grow)
+  implicit none
+  BEGIN_DOC
+  ! Size of the basis of the last call of the complex Davidson (cs_dav_2), for
+  ! the retries of diagonalize_ci_cs.
+  !
+  ! action = 'set' : called by davidson_cs2_hjj
+  ! action = 'get' : called by diagonalize_ci_cs
+  !
+  ! n_blocks : number of blocks of N_states_diag vectors of the basis
+  !
+  ! can_grow : .false. if the basis was limited by the memory or by the number
+  !            of determinants, and not by davidson_sze_max
+  END_DOC
+  character*(*), intent(in) :: action
+  integer, intent(inout)    :: n_blocks
+  logical, intent(inout)    :: can_grow
+
+  integer, save             :: n_blocks_last = 0
+  logical, save             :: can_grow_last = .False.
+
+  if (action == 'set') then
+    n_blocks_last = n_blocks
+    can_grow_last = can_grow
+  else
+    n_blocks = n_blocks_last
+    can_grow = can_grow_last
+  endif
 end

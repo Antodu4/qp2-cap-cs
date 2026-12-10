@@ -267,7 +267,7 @@ subroutine cs_natorb_weight_c(mode, ci, cj, f)
 end
 
 
-subroutine cs_natorb_from_complex_dm(dm_c, mode, use_abs, degen_tol, occ_re, occ_im, R)
+subroutine cs_natorb_from_complex_dm(dm_c, mode, rmode, degen_tol, occ_re, occ_im, R)
   implicit none
   BEGIN_DOC
 ! Real orbitals (columns of R, in the current MO basis, orthonormal) from the
@@ -280,31 +280,53 @@ subroutine cs_natorb_from_complex_dm(dm_c, mode, use_abs, degen_tol, occ_re, occ
 ! Each eigenvector v is first multiplied by the phase that makes v^T v real
 ! and positive, which is the phase that maximizes the norm of its real part
 ! (a c-normalized vector already has it). Then
-!   use_abs false : u = Re(v)
-!   use_abs true  : u_p = sign(Re v_p) |v_p|
+!   rmode 1 (complex_re)  : u = Re(v)
+!   rmode 2 (complex_abs) : u_p = sign(Re v_p) |v_p|
+!   rmode 3 (complex_svd) : sequential SVD, see below
 ! Eigenvalues closer than degen_tol form a degenerate group, in which the
 ! eigenvectors are arbitrary combinations (e.g. p_x + i p_y): the group is
 ! replaced by the real orthonormal basis closest to it, the left singular
 ! vectors of [Re V, Im V] with the largest singular values (for a single
 ! vector this is the direction of Re(v) above). Finally R = U (U^T U)^(-1/2).
+!
+! rmode 3: the groups (single vectors included) are taken one after the other
+! in the order of decreasing Re(occupation). For a group of ng vectors V_G,
+! M = (1 - Q Q^T) [Re V_G, Im V_G], where the columns of Q are the real
+! orbitals already built, and the group gets the ng left singular vectors of M
+! with the largest singular values. For a single vector v, the first one is
+! the real unit vector u maximizing |u^T v|^2 in the orthogonal complement of
+! the previous orbitals, independent of the phase of v: without the projector
+! it is the direction of Re(v) of rmode 1, so rmode 3 differs from rmode 1 by
+! the orthonormalization (sequential, the most occupied orbitals are kept as
+! close as possible to the complex ones, instead of symmetric). The orbitals
+! are orthonormal by construction (the final symmetric orthonormalization is
+! then the identity up to rounding). Printed: captured weight
+! sigma_k^2 / <|v|^2>_G, i.e. |u^T v|^2/|v|^2 for a single vector (1: the
+! complex orbital is real up to a phase and orthogonal to the previous ones).
   END_DOC
   complex*16, intent(in)         :: dm_c(mo_num,mo_num)
   integer, intent(in)            :: mode
-  logical, intent(in)            :: use_abs
+  integer, intent(in)            :: rmode
   double precision, intent(in)   :: degen_tol
   double precision, intent(out)  :: occ_re(mo_num), occ_im(mo_num)
   double precision, intent(out)  :: R(mo_num,mo_num)
 
-  integer                        :: n, i, j, k, p, i0, info, lwork, ng, n_group
+  integer                        :: n, i, j, k, p, i0, info, lwork, ng, n_group, it
   complex*16                     :: s, ph
-  double precision               :: x, re_frac_min, smin
+  double precision               :: x, re_frac_min, smin, vnorm2
   complex*16, allocatable        :: A(:,:), V(:,:), w(:), work(:), vl(:,:), vsrt(:,:)
   double precision, allocatable  :: ev(:), rwork(:), key(:), U(:,:), M(:,:), Us(:,:), D(:), Vt(:,:)
   double precision, allocatable  :: S2(:,:), S2vec(:,:), S2val(:), Sm12(:,:), re_frac(:)
+  double precision, allocatable  :: capt(:), QtM(:,:)
   integer, allocatable           :: iorder(:)
 
   n = mo_num
-  allocate(A(n,n), V(n,n), w(n), vsrt(n,n), key(n), iorder(n), U(n,n), re_frac(n))
+  if (rmode < 1 .or. rmode > 3) then
+    print *, irp_here, ': rmode must be 1 (Re), 2 (signed modulus) or 3 (sequential SVD), rmode = ', rmode
+    stop 1
+  endif
+  allocate(A(n,n), V(n,n), w(n), vsrt(n,n), key(n), iorder(n), U(n,n), re_frac(n), capt(n))
+  capt = -1.d0
 
   ! 1. Eigenpairs
   if (mode == 1) then
@@ -369,8 +391,42 @@ subroutine cs_natorb_from_complex_dm(dm_c, mode, use_abs, degen_tol, occ_re, occ
       if (cdabs(dcmplx(occ_re(i0+ng)-occ_re(i0+ng-1), occ_im(i0+ng)-occ_im(i0+ng-1))) >= degen_tol) exit
       ng = ng+1
     enddo
-    if (ng == 1) then
-      if (use_abs) then
+    if (rmode == 3) then
+      ! Sequential SVD: projection out of the orbitals 1..i0-1 already built
+      allocate(M(n,2*ng), Us(n,min(n,2*ng)), D(min(n,2*ng)), Vt(2*ng,2*ng))
+      vnorm2 = 0.d0
+      do k=1,ng
+        M(:,k)    = dble (vsrt(:,i0+k-1))
+        M(:,ng+k) = dimag(vsrt(:,i0+k-1))
+        vnorm2 = vnorm2 + sum(cdabs(vsrt(:,i0+k-1))**2)
+      enddo
+      vnorm2 = vnorm2 / dble(ng)
+      if (i0 > 1) then
+        allocate(QtM(i0-1,2*ng))
+        do it=1,2   ! twice: classical Gram-Schmidt made stable
+          call dgemm('T','N', i0-1, 2*ng, n, 1.d0, U, n, M, n, 0.d0, QtM, i0-1)
+          call dgemm('N','N', n, 2*ng, i0-1, -1.d0, U, n, QtM, i0-1, 1.d0, M, n)
+        enddo
+        deallocate(QtM)
+      endif
+      call svd(M, n, Us, n, D, Vt, 2*ng, n, 2*ng)
+      if (D(ng) < 1.d-10) then
+        print *, irp_here, ': complex orbitals ', i0, ' to ', i0+ng-1, &
+                 ' nearly in the span of the previous real orbitals, singular value ', D(ng)
+        stop 1
+      endif
+      do k=1,ng
+        U(:,i0+k-1) = Us(:,k)
+        capt(i0+k-1) = D(k)**2 / vnorm2
+      enddo
+      if (ng > 1) then
+        n_group += 1
+        write(*,'(A,I4,A,I4,A,F14.10,A,ES10.2)') ' Degenerate group of ', ng, ' orbitals from ', i0, &
+             ', occupation ', occ_re(i0), ', smallest kept singular value ', D(ng)
+      endif
+      deallocate(M, Us, D, Vt)
+    else if (ng == 1) then
+      if (rmode == 2) then
         do p=1,n
           U(p,i0) = sign(cdabs(vsrt(p,i0)), dble(vsrt(p,i0)))
         enddo
@@ -429,15 +485,22 @@ subroutine cs_natorb_from_complex_dm(dm_c, mode, use_abs, degen_tol, occ_re, occ
   re_frac_min = minval(re_frac)
   write(*,'(A,F12.8,A,I4)') ' Smallest weight of the real part of an eigenvector = ', re_frac_min, &
                             ' ; degenerate groups: ', n_group
+  if (rmode == 3) then
+    write(*,'(A,F12.8)') ' Smallest captured weight (sequential SVD) = ', minval(capt)
+  endif
 
-  write(*,'(A)') ' ====== ================ ================ ============'
-  write(*,'(A)') '   MO     Re occupation    Im occupation   |Re v|^2/|v|^2'
-  write(*,'(A)') ' ====== ================ ================ ============'
+  write(*,'(A)') ' ====== ================ ================ ============ ============'
+  write(*,'(A)') '   MO     Re occupation    Im occupation   |Re v|^2/|v|^2  captured'
+  write(*,'(A)') ' ====== ================ ================ ============ ============'
   do i=1,n
-    write(*,'(I7,1X,F16.10,1X,ES16.6,1X,F12.8)') i, occ_re(i), occ_im(i), re_frac(i)
+    if (rmode == 3) then
+      write(*,'(I7,1X,F16.10,1X,ES16.6,1X,F12.8,1X,F12.8)') i, occ_re(i), occ_im(i), re_frac(i), capt(i)
+    else
+      write(*,'(I7,1X,F16.10,1X,ES16.6,1X,F12.8,1X,A12)') i, occ_re(i), occ_im(i), re_frac(i), '-'
+    endif
   enddo
-  write(*,'(A)') ' ====== ================ ================ ============'
+  write(*,'(A)') ' ====== ================ ================ ============ ============'
 
-  deallocate(A, V, w, vsrt, key, iorder, U, re_frac, S2, S2vec, S2val, Sm12)
+  deallocate(A, V, w, vsrt, key, iorder, U, re_frac, capt, S2, S2vec, S2val, Sm12)
 
 end

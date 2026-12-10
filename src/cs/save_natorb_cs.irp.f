@@ -10,7 +10,9 @@ program save_natorb_cs
 ! the way the real orbitals are obtained from it by cs_natorb_diag (real_dm by
 ! default: diagonalization of its real part; complex_re and complex_abs:
 ! diagonalization of the complex density, then real part or signed modulus of
-! the eigenvectors, see cs_natorb_from_complex_dm). The
+! the eigenvectors; complex_svd: same diagonalization, then real orbitals built
+! one group after the other by SVD of [Re V, Im V] projected out of the
+! previous ones; see cs_natorb_from_complex_dm). The
 ! orbitals get the label cs_natorb_label (Natural by default; qp_edit only
 ! accepts a fixed list of labels). As in save_natorb, the real wave function
 ! is reset to the reference determinant and the |MO| integrals are marked to
@@ -70,9 +72,11 @@ subroutine run_save_natorb_cs
       dmode = 1
     case ('complex_abs')
       dmode = 2
+    case ('complex_svd')
+      dmode = 3
     case default
       print *, 'save_natorb_cs: unknown cs_natorb_diag ', trim(cs_natorb_diag), &
-               ' (real_dm, complex_re or complex_abs)'
+               ' (real_dm, complex_re, complex_abs or complex_svd)'
       stop 1
   end select
   if (dmode /= 0 .and. mode == 3) then
@@ -151,10 +155,10 @@ subroutine run_save_natorb_cs
     call lapack_diag(eigval, eigvec, dm_r, mo_num, mo_num)
     deallocate(eigvec)
   else
-    ! Eigenvectors of the complex density, made real (Re or signed modulus),
-    ! orthonormalized; eigval = real parts of the occupations
+    ! Eigenvectors of the complex density, made real (Re, signed modulus or
+    ! sequential SVD), orthonormal; eigval = real parts of the occupations
     allocate(occ_im(mo_num), R(mo_num,mo_num))
-    call cs_natorb_from_complex_dm(dm_c, mode, dmode == 2, cs_natorb_degen_tol, eigval, occ_im, R)
+    call cs_natorb_from_complex_dm(dm_c, mode, dmode, cs_natorb_degen_tol, eigval, occ_im, R)
     write(*,'(A,ES12.4)') ' Largest |Im occupation| = ', maxval(dabs(occ_im))
   endif
   n_neg = 0

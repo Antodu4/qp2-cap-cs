@@ -163,6 +163,14 @@ subroutine davidson_diag_hjj_sjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_
   logical                        :: disk_based
   double precision               :: energy_shift(N_st_diag_in*davidson_sze_max)
 
+  ! Wall time of each part of the Davidson (davidson_timers), accumulated by
+  ! dr_lap: 1 H|u> and S2|u>, 2 dressing, 3 projection of S2, 4 projection of
+  ! H and overlap U^T U, 5 subspace eigenproblem (dsygv, energies, S2),
+  ! 6 state following, 7 Ritz vectors and residuals, 8 restart (re-contraction
+  ! of U, W, S) and printing. dr_tc: values at the start of the current cycle.
+  double precision               :: dr_t(8), dr_tc(8), dr_w0
+  integer                        :: dr_nhu, dr_nhu_rst
+
   include 'constants.include.F'
 
   N_st_diag = N_st_diag_in
@@ -184,6 +192,7 @@ subroutine davidson_diag_hjj_sjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_
   overlap = 0.d0
 
   PROVIDE nuclear_repulsion expected_s2 psi_bilinear_matrix_order psi_bilinear_matrix_order_reverse threshold_davidson_pt2 threshold_davidson_from_pt2
+  PROVIDE davidson_timers
 
   call write_time(6)
   write(6,'(A)') ''
@@ -321,6 +330,11 @@ subroutine davidson_diag_hjj_sjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_
 
   converged = .False.
 
+  dr_t = 0.d0
+  dr_nhu = 0
+  dr_nhu_rst = 0
+  call wall_time(dr_w0)
+
   do k=N_st+1,N_st_diag
     do i=1,sze
         call random_number(r1)
@@ -347,6 +361,7 @@ subroutine davidson_diag_hjj_sjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_
     if (itertot == 8) then
       exit
     endif
+    dr_tc(1:8) = dr_t(1:8)
 
     iter = 0
     do while (iter < itermax-1)
@@ -355,6 +370,7 @@ subroutine davidson_diag_hjj_sjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_
 
       shift  = N_st_diag*(iter-1)
       shift2 = N_st_diag*iter
+      call dr_lap(dr_t, 8, dr_w0)
 
 !      if ((iter > 1).or.(itertot == 1)) then
         ! Compute |W_k> = \sum_i |i><i|H|u_k>
@@ -366,6 +382,11 @@ subroutine davidson_diag_hjj_sjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_
             call H_S2_u_0_nstates_openmp(W(1,shift+1),S_d,U(1,shift+1),N_st_diag,sze)
         endif
         S(1:sze,shift+1:shift+N_st_diag) = real(S_d(1:sze,1:N_st_diag))
+        call dr_lap(dr_t, 1, dr_w0)
+        dr_nhu = dr_nhu + N_st_diag
+        ! At the start of a restart cycle, W(:,1:N_st_diag) was already obtained
+        ! by the re-contraction: these products are recomputed
+        if ((itertot > 1).and.(iter == 1)) dr_nhu_rst = dr_nhu_rst + N_st_diag
 !      else
 !         ! Already computed in update below
 !         continue
@@ -421,6 +442,7 @@ subroutine davidson_diag_hjj_sjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_
 
         endif
       endif
+      call dr_lap(dr_t, 2, dr_w0)
 
       ! Compute s_kl = <u_k | S_l> = <u_k| S2 |u_l>
       ! -------------------------------------------
@@ -435,6 +457,7 @@ subroutine davidson_diag_hjj_sjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_
           enddo
         enddo
         !$OMP END PARALLEL DO
+      call dr_lap(dr_t, 3, dr_w0)
 
       ! Compute h_kl = <u_k | W_l> = <u_k| H |u_l>
       ! -------------------------------------------
@@ -445,6 +468,7 @@ subroutine davidson_diag_hjj_sjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_
       call dgemm('T','N', shift2, shift2, sze,                       &
           1.d0, U, size(U,1), U, size(U,1),                          &
           0.d0, s_tmp, size(s_tmp,1))
+      call dr_lap(dr_t, 4, dr_w0)
 
 !      ! Penalty method
 !      ! --------------
@@ -533,6 +557,7 @@ subroutine davidson_diag_hjj_sjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_
           state_ok(k) = .True.
         enddo
       endif
+      call dr_lap(dr_t, 5, dr_w0)
 
       if (state_following) then
          if (.not. only_expected_s2) then
@@ -649,6 +674,7 @@ subroutine davidson_diag_hjj_sjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_
 
       ! Swapped eigenvectors
       prev_y = y
+      call dr_lap(dr_t, 6, dr_w0)
 
 
       ! Express eigenvectors of h in the determinant basis
@@ -690,6 +716,7 @@ subroutine davidson_diag_hjj_sjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_
       else
         write(*,'(1X,I3,1X,100(1X,F16.10,1X,F11.6,1X,ES11.3))') iter-1, to_print(1:3,1:N_st)
       endif
+      call dr_lap(dr_t, 7, dr_w0)
 
       ! Check convergence
       if (iter > 1) then
@@ -746,9 +773,30 @@ subroutine davidson_diag_hjj_sjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_
         U(i,k) = u_in(i,k)
       enddo
     enddo
+    call dr_lap(dr_t, 8, dr_w0)
+
+    if (davidson_timers) then
+      write(6,'(A,I3,A,I4,A,I6,A,8F9.1,A,F10.1)') ' DR time cycle', itertot, '  iterations', iter,    &
+          '  subspace', shift2, '  Hu dress S2proj Hproj eig follow ritz+res restart (s):',          &
+          dr_t(1:8) - dr_tc(1:8), '  total', sum(dr_t(1:8) - dr_tc(1:8))
+    endif
 
   enddo
 
+
+  call dr_lap(dr_t, 8, dr_w0)
+  if (davidson_timers) then
+    write(6,'(A,I3,A,L2,A,I10,A,I4,A,I6)') ' DR time end  cycles', itertot, '  converged', converged,   &
+        '  determinants', sze, '  states in diagonalization', N_st_diag, '  largest subspace', N_st_diag*itermax
+    write(6,'(A,8F10.1,A,F11.1)') ' DR time end  Hu dress S2proj Hproj eig follow ritz+res restart (s):', &
+        dr_t(1:8), '  total', sum(dr_t(1:8))
+    if (sum(dr_t(1:8)) > 0.d0) then
+      write(6,'(A,8F6.1)') ' DR time end  (% of total)                                              ', &
+          100.d0 * dr_t(1:8) / sum(dr_t(1:8))
+    endif
+    write(6,'(A,I8,A,I8,A,F10.3)') ' DR time end  H|u> products', dr_nhu, '  recomputed at restarts', dr_nhu_rst, &
+        '  s per product (H|u> part)', dr_t(1) / dble(max(1,dr_nhu))
+  endif
 
   call nullify_small_elements(sze,N_st_diag,U,size(U,1),threshold_davidson_pt2)
   do k=1,N_st_diag
@@ -789,8 +837,16 @@ subroutine davidson_diag_hjj_sjj(dets_in,u_in,H_jj,s2_out,energies,dim_in,sze,N_
 end
 
 
-
-
-
-
-
+subroutine dr_lap(t, k, w0)
+  implicit none
+  BEGIN_DOC
+  ! davidson_timers: adds the wall time elapsed since w0 to t(k) and sets w0 to
+  ! the current wall time
+  END_DOC
+  double precision, intent(inout) :: t(*), w0
+  integer, intent(in)             :: k
+  double precision                :: w1
+  call wall_time(w1)
+  t(k) = t(k) + w1 - w0
+  w0 = w1
+end

@@ -95,6 +95,8 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
   ! Debug diagnostics of the PT2 (pt2_diag): values of the space on which the
   ! stopping test is evaluated, and one record per theta and state (CSREC)
   logical                        :: stop_next
+  ! stopping test passed on the PT2 of the current space (exit before the selection)
+  logical                        :: stop_pt2
   double precision, allocatable  :: var_stop(:), abspt2_stop(:), sumim_stop(:), sabs_stop(:)
   double precision, allocatable  :: csrec(:,:)
   integer                        :: ncsrec
@@ -297,6 +299,7 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
     pt2_data % variance = huge(1.e0)
 
     inner_iter = 0
+    stop_pt2   = .False.
     call cs_extrap_reset()                 ! extrapolation points of this theta
     if (pt2_diag) then
       ! -1 : no CIPSI iteration at this theta (the loop was not entered)
@@ -380,6 +383,32 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
       ! build_psi_coef_cs_sorted overwrote the real psi_coef; restore it
       psi_coef = psi_coef_tmpsave
       touch psi_coef
+
+      ! Stopping test on the PT2 of the space just diagonalized, BEFORE the
+      ! selection: once this space has converged, enlarging it (about 2 N_det)
+      ! and diagonalizing it once more is useless. The converged space is the
+      ! current one, whose PT2 is known. The N_det_max test stays at the loop head.
+      stop_pt2 = .not. ( (pt2_stop_value(pt2_data) > pt2_max) .and.            &
+          (maxval(abs(pt2_data % variance(1:N_states))) > variance_max) .and.   &
+          (correlation_energy_ratio <= correlation_energy_ratio_max) )
+      if (stop_pt2) then
+        if (pt2_diag) then
+          do s = 1, N_states
+            write(*,'(A,F7.4,A,I3,A,I2,A,I10,A,7(1X,ES12.4),A,L2)') ' STOPTEST theta', theta_cs, ' it', inner_iter, &
+                ' st', s, ' Ndet', N_det,                                                &
+                ' RePT2 ImPT2 |PT2| var sumIm S stopval :', pt2_data % pt2(s), pt2_data % pt2_im(s), &
+                abspt2_stop(s), var_stop(s), sumim_stop(s), sabs_stop(s), pt2_stop_value(pt2_data), &
+                '   stop =', stop_pt2
+          enddo
+        endif
+        write(*,'(A,I10)') ' Stopping test passed before the selection: converged space N_det = ', N_det
+        ! ZMQ_pt2 has put the selected determinants in the H_apply buffer: empty
+        ! it, otherwise they would be added to the space of the next theta
+        do j = 0, nproc-1
+          H_apply_buffer(j)%N_det = 0
+        enddo
+        exit
+      endif
 
       if (qp_stop()) exit
 
@@ -470,10 +499,12 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
     enddo
 
     ! -------------------------------------------------------------------------
-    ! End of the theta, as in run_stochastic_cs_cipsi (and the real CIPSI):
-    ! the converged energy of the final space is recorded without PT2. A final
-    ! PT2 (no selection) is computed only when the loop stopped because
-    ! N_det > N_det_max, i.e. when no space passed the stopping test.
+    ! End of the theta. When the stopping test passed (stop_pt2), the loop left
+    ! before the selection: the final space is the converged one and its PT2 is
+    ! known (unlike run_stochastic_cs_cipsi and the real CIPSI, which select and
+    ! diagonalize once more before testing). A final PT2 (no selection) is
+    ! computed only when the loop stopped because N_det > N_det_max, i.e. when
+    ! no space passed the stopping test.
     ! -------------------------------------------------------------------------
     n_cipsi = inner_iter
     final_pt2 = (.not.qp_stop()) .and.                                  &
@@ -548,7 +579,8 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
         csrec(4,ncsrec)  = dble(n_cipsi)
         csrec(5,ncsrec)  = dble(e_theta(s,k_theta))
         csrec(6,ncsrec)  = dimag(e_theta(s,k_theta))
-        if (final_pt2) then
+        if (final_pt2 .or. stop_pt2) then
+          ! PT2 of the final space (final PT2, or space of the stopping decision)
           csrec(7,ncsrec)  = dble(e_theta(s,k_theta))  + pt2_data % pt2(s)
           csrec(8,ncsrec)  = dimag(e_theta(s,k_theta)) + pt2_data % pt2_im(s)
           csrec(9,ncsrec)  = pt2_data % variance(s)
@@ -604,7 +636,8 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
   if (pt2_diag) then
     write(*,'(A)') ''
     write(*,'(A)') ' CSREC : one line per theta and state (debug pt2_diag). Final space: E, E+PT2, variance, sum|Im e|,'
-    write(*,'(A)') ' CSREC   S = sum|e| (no final PT2 unless N_det_max: E+PT2 = E and -1) ; space of the stopping'
+    write(*,'(A)') ' CSREC   S = sum|e| (PT2 of the final space if the stopping test passed or with N_det_max,'
+    write(*,'(A)') ' CSREC   otherwise E+PT2 = E and -1) ; space of the stopping'
     write(*,'(A)') ' CSREC   decision: variance, |PT2|, sum|Im e|, S ; flag ok if the variance (final space, or else'
     write(*,'(A)') ' CSREC   space of the stopping decision) is below 1e-3, suspect otherwise.'
     do i = 1, ncsrec

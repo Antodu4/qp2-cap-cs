@@ -24,8 +24,13 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
 ! first, see cs_truncate_wf). The truncated complex coefficients, already rotated, are
 ! the Davidson guess, and the CIPSI then grows the space at the new theta,
 ! where the discarded determinants can be selected again. Each theta stops
-! on the same test as without warm start, so it keeps the same margin of one
-! enlargement after the PT2 has passed pt2_max.
+! on the same test as without warm start.
+!
+! STOPPING TEST (cs_stop_before_selection, true by default): the test is
+! checked on the PT2 of the space just diagonalized, before the selection;
+! once it passes, the theta stops on this converged space. With false, as in
+! the real CIPSI, the selected determinants are added and the enlarged space
+! (about 2 N_det) is diagonalized once more before stopping.
 !
 ! Why truncate: starting from the full space of the previous theta, the
 ! CIPSI could only add determinants, and the space would grow from one theta
@@ -95,6 +100,8 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
   ! rec columns: 1=iter 2=n_det 3=theta 4=state 5=ReE 6=ImE 7=ReE+PT2 8=ImE+PT2 9=RePT2 10=ImPT2 11=variance
   integer                        :: inner_iter, s, nrec, cap
   logical                        :: final_pt2
+  ! stopping test passed on the PT2 of the current space (exit before the selection)
+  logical                        :: stop_pt2
   double precision, allocatable  :: rec(:,:), rec_tmp(:,:)
 
   PROVIDE H_apply_buffer_allocated distributed_davidson mo_two_e_integrals_in_map
@@ -252,6 +259,7 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
     pt2_data % variance = huge(1.e0)
 
     inner_iter = 0
+    stop_pt2   = .False.
 
     ! -------------------------------------------------------------------------
     ! INNER CIPSI LOOP at fixed theta
@@ -317,6 +325,25 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
       ! build_psi_coef_cs_sorted overwrote the real psi_coef; restore it
       psi_coef = psi_coef_tmpsave
       touch psi_coef
+
+      ! Stopping test on the PT2 of the space just diagonalized, BEFORE the
+      ! selection (cs_stop_before_selection): once this space has converged,
+      ! enlarging it (about 2 N_det) and diagonalizing it once more is useless.
+      ! The converged space is the current one, whose PT2 is known and already
+      ! recorded above. The N_det_max test stays at the loop head.
+      if (cs_stop_before_selection) then
+        stop_pt2 = .not. ( cs_cipsi_continue(pt2_data) .and.                 &
+            (correlation_energy_ratio <= correlation_energy_ratio_max) )
+        if (stop_pt2) then
+          write(*,'(A,I10)') ' Stopping test passed before the selection: converged space N_det = ', N_det
+          ! ZMQ_pt2 has put the selected determinants in the H_apply buffer:
+          ! empty it, otherwise they would be added to the space of the next theta
+          do j = 0, nproc-1
+            H_apply_buffer(j)%N_det = 0
+          enddo
+          exit
+        endif
+      endif
 
       if (qp_stop()) exit
 
@@ -391,12 +418,17 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
     enddo
 
     ! -------------------------------------------------------------------------
-    ! End of the theta, as in run_stochastic_cs_cipsi and the real CIPSI.
-    ! The stopping test is checked after the selected determinants have been
-    ! added: the final space has no PT2. Its converged energy is recorded
-    ! without PT2 (block B of the trajectory); the last PT2 printed is that of
-    ! the space that passed the test. A PT2 of the final space (no selection)
-    ! is computed only when the CIPSI stopped because N_det > N_det_max.
+    ! End of the theta.
+    ! With cs_stop_before_selection (stop_pt2), the loop left before the
+    ! selection: the final space is the converged one, its PT2 is known and its
+    ! record (E, PT2) is already in the trajectory.
+    ! Otherwise, as in run_stochastic_cs_cipsi and the real CIPSI, the stopping
+    ! test is checked after the selected determinants have been added: the
+    ! final space has no PT2. Its converged energy is recorded without PT2
+    ! (block B of the trajectory); the last PT2 printed is that of the space
+    ! that passed the test.
+    ! A PT2 of the final space (no selection) is computed only when the CIPSI
+    ! stopped because N_det > N_det_max.
     ! -------------------------------------------------------------------------
     final_pt2 = (.not.qp_stop()) .and.                                  &
         (N_det > N_det_max) .and.                                       &

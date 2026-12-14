@@ -204,6 +204,24 @@ subroutine run_stochastic_cs_cipsi(Ev,PT2)
         touch psi_coef
     endif
 
+    ! Stopping test on the PT2 of the space just diagonalized, BEFORE the
+    ! selection (cs_stop_before_selection): once this space has converged,
+    ! enlarging it (about 2 N_det) and diagonalizing it once more is useless.
+    ! The converged space is the current one, whose PT2 is known and already
+    ! recorded above. The N_det_max test stays at the loop head.
+    if (cs_stop_before_selection) then
+      if (.not. ( cs_cipsi_continue(pt2_data) .and.                                   &
+          (correlation_energy_ratio <= correlation_energy_ratio_max) )) then
+        write(*,'(A,I10)') ' Stopping test passed before the selection: converged space N_det = ', N_det
+        ! ZMQ_pt2 has put the selected determinants in the H_apply buffer:
+        ! empty it, otherwise they would be added to the next space
+        do j = 0, nproc-1
+          H_apply_buffer(j)%N_det = 0
+        enddo
+        exit
+      endif
+    endif
+
     if (qp_stop()) exit
 
     ! Add selected determinants

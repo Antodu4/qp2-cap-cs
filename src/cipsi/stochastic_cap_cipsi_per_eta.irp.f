@@ -24,6 +24,12 @@ subroutine run_stochastic_cap_cipsi_per_eta(Ev,PT2)
 ! guess, and the CIPSI then grows the space at the new eta with the usual
 ! stopping test. CAP counterpart of cs_warm_start.
 !
+! STOPPING TEST (cap_stop_before_selection, true by default): the test is
+! checked on the PT2 of the space just diagonalized, before the selection;
+! once it passes, the eta stops on this converged space. With false, as in
+! the real CIPSI, the selected determinants are added and the enlarged space
+! is diagonalized once more before stopping.
+!
 ! SAVE / RESTART: with cap_save_wf, the complex wave function of each
 ! converged eta is saved in the cap group of the EZFIO (the last one is kept).
 ! With cap_restart_wf, the first eta starts from it as a warm start (same
@@ -310,6 +316,24 @@ subroutine run_stochastic_cap_cipsi_per_eta(Ev,PT2)
       psi_coef = psi_coef_tmpsave
       touch psi_coef
 
+      ! Stopping test on the PT2 of the space just diagonalized, BEFORE the
+      ! selection (cap_stop_before_selection): once this space has converged,
+      ! enlarging it (about 2 N_det) and diagonalizing it once more is useless.
+      ! The converged space is the current one, whose PT2 is known and already
+      ! recorded above. The N_det_max test stays at the loop head.
+      if (cap_stop_before_selection) then
+        if (.not. ( cap_cipsi_continue(pt2_data) .and.                                   &
+            (correlation_energy_ratio <= correlation_energy_ratio_max) )) then
+          write(*,'(A,I10)') ' Stopping test passed before the selection: converged space N_det = ', N_det
+          ! ZMQ_pt2 has put the selected determinants in the H_apply buffer:
+          ! empty it, otherwise they would be added to the next space
+          do j = 0, nproc-1
+            H_apply_buffer(j)%N_det = 0
+          enddo
+          exit
+        endif
+      endif
+
       if (qp_stop()) exit
 
       ! Add selected determinants
@@ -383,12 +407,16 @@ subroutine run_stochastic_cap_cipsi_per_eta(Ev,PT2)
     enddo
 
     ! -------------------------------------------------------------------------
-    ! End of the eta, as in run_stochastic_cap_cipsi and the real CIPSI.
-    ! The stopping test is checked after the selected determinants have been
-    ! added: the final space has no PT2. Its converged energy is recorded
-    ! without PT2 (block B of the trajectory); the last PT2 printed is that of
-    ! the space that passed the test. A PT2 of the final space (no selection)
-    ! is computed only when the CIPSI stopped because N_det > N_det_max.
+    ! End of the eta.
+    ! With cap_stop_before_selection, the loop left before the selection when
+    ! the stopping test passed: the final space is the converged one, its PT2
+    ! is known and its record (E, PT2) is already in the trajectory.
+    ! Otherwise, as in the real CIPSI, the stopping test is checked after the
+    ! selected determinants have been added: the final space has no PT2. Its
+    ! converged energy is recorded without PT2 (block B of the trajectory); the
+    ! last PT2 printed is that of the space that passed the test.
+    ! A PT2 of the final space (no selection) is computed only when the CIPSI
+    ! stopped because N_det > N_det_max.
     ! -------------------------------------------------------------------------
     final_pt2 = (.not.qp_stop()) .and.                                  &
         (N_det > N_det_max) .and.                                       &

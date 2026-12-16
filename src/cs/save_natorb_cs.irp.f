@@ -17,7 +17,10 @@ program save_natorb_cs
 ! accepts a fixed list of labels). As in save_natorb, the real wave function
 ! is reset to the reference determinant and the |MO| integrals are marked to
 ! be recomputed; the saved complex wave function, expressed on the previous
-! orbitals, is marked obsolete so that cs_wf_stored rejects it afterwards.
+! orbitals, is marked obsolete so that cs_wf_stored rejects it afterwards,
+! unless cs_natorb_project_wf is true: it is then projected onto the new
+! orbitals and saved with their label (cs_wf_project_rotation), so that the
+! next CS-CIPSI can restart from it (cs_restart_wf).
   END_DOC
   PROVIDE nucl_coord
   ! The real wave function of determinants/ is not used: with read_wf false,
@@ -49,7 +52,7 @@ subroutine run_save_natorb_cs
   integer(bit_kind), allocatable :: det(:,:,:)
   complex*16, allocatable        :: coef(:,:)
   double precision, allocatable  :: dm_r(:,:), w_im(:), eigval(:), eigvec(:,:)
-  double precision, allocatable  :: occ_im(:), R(:,:), mo_coef_new(:,:)
+  double precision, allocatable  :: occ_im(:), R(:,:), mo_coef_new(:,:), mo_coef_old(:,:)
   complex*16, allocatable        :: dm_c(:,:)
 
   select case (trim(cs_natorb_dm))
@@ -101,6 +104,11 @@ subroutine run_save_natorb_cs
   endif
   allocate(det(N_int,2,n), coef(n,N_states))
   call cs_wf_read(n, det, coef)
+  ! MOs of the saved wave function, for its projection onto the new ones
+  if (cs_natorb_project_wf) then
+    allocate(mo_coef_old(ao_num,mo_num))
+    mo_coef_old = mo_coef
+  endif
 
   ! The saved determinants become the current wave function (psi_coef only
   ! fixes the array sizes of the bilinear providers; the density uses coef)
@@ -192,11 +200,17 @@ subroutine run_save_natorb_cs
   call orthonormalize_mos
   call save_mos
   call save_ref_determinant
-  ! The saved complex wave function is expressed on the previous MOs, which
-  ! may have the same label: mark it obsolete so that cs_wf_stored rejects it
-  label_obs = 'Obsolete'
-  call ezfio_set_cs_psi_cs_wf_mo_label(label_obs)
-  print *, 'Saved CS wave function marked obsolete (expressed on the previous MOs)'
+  if (cs_natorb_project_wf) then
+    ! Saved complex wave function rewritten on the new MOs, with their label
+    call cs_wf_project_rotation(n, det, coef, mo_coef_old, cs_natorb_project_min_weight)
+    deallocate(mo_coef_old)
+  else
+    ! The saved complex wave function is expressed on the previous MOs, which
+    ! may have the same label: mark it obsolete so that cs_wf_stored rejects it
+    label_obs = 'Obsolete'
+    call ezfio_set_cs_psi_cs_wf_mo_label(label_obs)
+    print *, 'Saved CS wave function marked obsolete (expressed on the previous MOs)'
+  endif
 
   deallocate(det, coef, dm_r, w_im)
 

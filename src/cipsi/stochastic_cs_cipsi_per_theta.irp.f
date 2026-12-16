@@ -235,6 +235,12 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
           endif
         enddo
       endif
+      ! psi_det may be smaller than the restart space (EZFIO with a single
+      ! determinant, e.g. after save_natorb_cs with cs_natorb_project_wf)
+      if (psi_det_size < n_keep) then
+        psi_det_size = n_keep
+        TOUCH psi_det_size
+      endif
       N_det = n_keep
       psi_det (:,:,1:n_keep)        = det_keep(:,:,1:n_keep)
       psi_coef(1:n_keep,1:N_states) = dble(cs_keep(1:n_keep,1:N_states))

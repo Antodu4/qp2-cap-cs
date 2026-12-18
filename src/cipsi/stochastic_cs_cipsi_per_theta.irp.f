@@ -97,6 +97,8 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
   logical                        :: stop_next
   ! stopping test passed on the PT2 of the current space (exit before the selection)
   logical                        :: stop_pt2
+  ! real Davidson skipped after the selection (cs_skip_real_diag, Davidson branch only)
+  logical                        :: skip_real
   double precision, allocatable  :: var_stop(:), abspt2_stop(:), sumim_stop(:), sabs_stop(:)
   double precision, allocatable  :: csrec(:,:)
   integer                        :: ncsrec
@@ -306,6 +308,7 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
 
     inner_iter = 0
     stop_pt2   = .False.
+    skip_real  = .False.
     call cs_extrap_reset()                 ! extrapolation points of this theta
     if (pt2_diag) then
       ! -1 : no CIPSI iteration at this theta (the loop was not entered)
@@ -428,9 +431,23 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
       PROVIDE  psi_det
       PROVIDE  psi_det_sorted
 
-      call diagonalize_CI
-      call save_wavefunction
-      call save_energy(psi_energy_with_nucl_rep, zeros)
+      ! Real Davidson on the enlarged space. In the Davidson branch of
+      ! diagonalize_ci_cs (N_det > n_det_max_full) nothing uses its result: the
+      ! complex Davidson starts from the remapped CS coefficients below, and the
+      ! selection and the PT2 use the CS coefficients and psi_energy_cs. It is
+      ! then skipped (cs_skip_real_diag), and the real coefficients written to
+      ! the EZFIO are the real part of the CS wave function (after the complex
+      ! Davidson). The Lapack branch (N_det <= n_det_max_full) follows the state
+      ! by its overlap with the real coefficients: the real diagonalization is kept.
+      skip_real = cs_skip_real_diag .and. (N_det > N_det_max_full)
+      if (skip_real) then
+        write(*,'(A,I10,A)') ' Real diagonalization skipped (cs_skip_real_diag): N_det = ', N_det, &
+                             ' > n_det_max_full'
+      else
+        call diagonalize_CI
+        call save_wavefunction
+        call save_energy(psi_energy_with_nucl_rep, zeros)
+      endif
 
       ! Remap the previous CS coefficients onto the new determinant ordering
       ! (new determinants are zero-padded); reuse as the Davidson guess.
@@ -484,6 +501,17 @@ subroutine run_stochastic_cs_cipsi_per_theta(Ev,PT2)
       allocate(tmp_cs(N_det,N_states), tmp_det(N_int,2,N_det))
       tmp_cs  = psi_cs_coef
       tmp_det = psi_det
+
+      if (skip_real) then
+        ! No real Davidson: the real coefficients (EZFIO, guess of the next
+        ! program) are the normalized real part of the CS wave function
+        do s = 1, N_states
+          psi_coef(1:N_det,s) = dble(psi_cs_coef(1:N_det,s))
+          call normalize(psi_coef(1,s),N_det)
+        enddo
+        SOFT_TOUCH psi_coef
+        call save_wavefunction
+      endif
 
       if (pt2_diag) then
         ! Same condition as the loop head: the decision taken on the PT2 of the
